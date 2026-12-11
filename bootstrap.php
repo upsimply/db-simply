@@ -63,12 +63,17 @@ try {
 $config = Config::load($home);
 
 // The driver's own extension: mysqli for MariaDB and MySQL, pgsql for
-// PostgreSQL. Only the one the configured server needs is required.
-$driverExtension = $config->get('db.driver') === 'pgsql' ? 'pgsql' : 'mysqli';
+// PostgreSQL, pdo_sqlite for a SQLite file. Only the one the configured
+// database needs is required.
+$driverExtension = match ($config->get('db.driver')) {
+    'pgsql' => 'pgsql',
+    'sqlite' => 'pdo_sqlite',
+    default => 'mysqli',
+};
 
 if (! extension_loaded($driverExtension)) {
     http_response_code(500);
-    exit("DB Simply requires the {$driverExtension} extension for this database server.");
+    exit("DB Simply requires the {$driverExtension} extension for this database.");
 }
 
 return $config;

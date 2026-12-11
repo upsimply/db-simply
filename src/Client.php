@@ -10,11 +10,12 @@ use mysqli;
 /**
  * A connection to the database server, for the queries the app builds itself.
  *
- * Two drivers stand behind it: {@see MysqlClient} for MariaDB and MySQL, and
- * {@see PgsqlClient} for PostgreSQL. Everything that differs between the two
- * SQL dialects in what the browsing, editing and console code builds -- how a
- * name is quoted, how a value is cut for a preview, how a search ignores case
- * -- is asked of the client, so that code is written once for both.
+ * Three drivers stand behind it: {@see MysqlClient} for MariaDB and MySQL,
+ * {@see PgsqlClient} for PostgreSQL and {@see SqliteClient} for an SQLite
+ * file. Everything that differs between the SQL dialects in what the
+ * browsing, editing and console code builds -- how a name is quoted, how a
+ * value is cut for a preview, how a search ignores case -- is asked of the
+ * client, so that code is written once for all of them.
  *
  * Everything here quotes what it is given, and turns a server error into one
  * the user can read.
@@ -25,8 +26,11 @@ abstract class Client
 
     public const string PGSQL = 'pgsql';
 
+    public const string SQLITE = 'sqlite';
+
     /**
-     * The driver behind the connection: {@see self::MYSQL} or {@see self::PGSQL}.
+     * The driver behind the connection: {@see self::MYSQL}, {@see self::PGSQL}
+     * or {@see self::SQLITE}.
      */
     abstract public function driver(): string;
 
@@ -145,13 +149,29 @@ abstract class Client
         return $this->driver() === self::PGSQL;
     }
 
+    public function isSqlite(): bool
+    {
+        return $this->driver() === self::SQLITE;
+    }
+
     /**
-     * The engine for display and for the browser: "mariadb", "mysql" or "postgres".
+     * Whether the server is MariaDB or MySQL, which the features built on
+     * mysqli and on their SQL alone are for.
+     */
+    public function isMysql(): bool
+    {
+        return $this->driver() === self::MYSQL;
+    }
+
+    /**
+     * The engine for display and for the browser: "mariadb", "mysql",
+     * "postgres" or "sqlite".
      */
     public function engine(): string
     {
         return match (true) {
             $this->isPostgres() => 'postgres',
+            $this->isSqlite() => 'sqlite',
             $this->isMariaDb() => 'mariadb',
             default => 'mysql',
         };
@@ -164,6 +184,7 @@ abstract class Client
     {
         return match ($this->engine()) {
             'postgres' => 'PostgreSQL',
+            'sqlite' => 'SQLite',
             'mariadb' => 'MariaDB',
             default => 'MySQL',
         };
@@ -211,6 +232,14 @@ abstract class Client
     }
 
     /**
+     * The statement that opens a transaction.
+     */
+    public function beginTransaction(): string
+    {
+        return 'START TRANSACTION';
+    }
+
+    /**
      * An INSERT of a row made entirely of column defaults.
      */
     public function insertDefaults(string $qualifiedTable): string
@@ -220,8 +249,8 @@ abstract class Client
 
     /**
      * The mysqli connection, for the MariaDB and MySQL features that use it
-     * directly. Those features are not offered on PostgreSQL; this is the
-     * backstop should one be reached anyway.
+     * directly. Those features are not offered on PostgreSQL or SQLite; this
+     * is the backstop should one be reached anyway.
      */
     public function mysqli(): mysqli
     {

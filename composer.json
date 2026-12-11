@@ -1,12 +1,13 @@
 {
     "name": "wpsimply/db-simply",
-    "description": "A small, self-hosted web UI for MariaDB, MySQL and PostgreSQL with one-time sign-on, built to sit next to a hosting control panel the way phpMyAdmin does.",
+    "description": "A small, self-hosted web UI for MariaDB, MySQL, PostgreSQL and SQLite with one-time sign-on, built to sit next to a hosting control panel the way phpMyAdmin does.",
     "type": "project",
     "license": "MIT",
     "keywords": [
         "mysql",
         "mariadb",
         "postgresql",
+        "sqlite",
         "admin",
         "gui",
         "sso",
@@ -26,7 +27,8 @@
     },
     "suggest": {
         "ext-mysqli": "For MariaDB and MySQL (DB_SIMPLY_DB_DRIVER=mysql).",
-        "ext-pgsql": "For PostgreSQL (DB_SIMPLY_DB_DRIVER=pgsql)."
+        "ext-pgsql": "For PostgreSQL (DB_SIMPLY_DB_DRIVER=pgsql).",
+        "ext-pdo_sqlite": "For SQLite (DB_SIMPLY_DB_DRIVER=sqlite)."
     },
     "autoload": {
         "psr-4": {

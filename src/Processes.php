@@ -22,7 +22,12 @@ final class Processes
      */
     public function all(): array
     {
-        return $this->client->isPostgres() ? $this->postgres() : $this->mysql();
+        return match (true) {
+            // A file has no server keeping a list of who is reading it.
+            $this->client->isSqlite() => [],
+            $this->client->isPostgres() => $this->postgres(),
+            default => $this->mysql(),
+        };
     }
 
     /**

@@ -72,13 +72,15 @@ final class Config
     {
         return [
             'db' => [
-                // mysql (MariaDB and MySQL) or pgsql (PostgreSQL).
+                // mysql (MariaDB and MySQL), pgsql (PostgreSQL) or sqlite.
                 'driver' => 'mysql',
                 'host' => '127.0.0.1',
                 // 0: the driver's own, 3306 or 5432.
                 'port' => 0,
-                // PostgreSQL only: the database a session starts in when the
+                // PostgreSQL: the database a session starts in when the
                 // sign-on names none. Every connection is to one database.
+                // SQLite: the path of the database file, the one every
+                // session opens.
                 'database' => null,
                 'socket' => null,
                 'timeout' => 5,

@@ -64,6 +64,10 @@ try {
         throw new UserError('Importing SQL files is not available on PostgreSQL yet. Use psql or pg_restore.', 400);
     }
 
+    if ($config->get('db.driver') === \DbSimply\Client::SQLITE) {
+        throw new UserError('Importing SQL files is not available on SQLite.', 400);
+    }
+
     $connect = static function () use ($config, $grant): array {
         $client = (new Connection($config))->open($grant);
         $hidden = $config->get('hidden_databases');

@@ -9,6 +9,9 @@ use mysqli;
 use PgSql\Result;
 use mysqli_result;
 use mysqli_sql_exception;
+use PDO;
+use PDOException;
+use PDOStatement;
 
 /**
  * Runs the SQL a user types, one statement at a time.
@@ -23,7 +26,8 @@ use mysqli_sql_exception;
  * server does the cutting where it can: on MariaDB and MySQL sql_select_limit
  * stops a plain SELECT early without touching the text of the query; on
  * PostgreSQL, which holds a whole result in memory, a SELECT is read through
- * a cursor, so only the rows shown are ever fetched.
+ * a cursor, so only the rows shown are ever fetched; SQLite steps to a row
+ * only when it is asked for one.
  */
 final class Console
 {
@@ -79,6 +83,10 @@ final class Console
 
         if ($this->client instanceof PgsqlClient) {
             return $this->runPostgres($this->client, $statements, $database);
+        }
+
+        if ($this->client instanceof SqliteClient) {
+            return $this->runSqlite($this->client, $statements);
         }
 
         $mysqli = $this->client->mysqli();
@@ -378,6 +386,130 @@ final class Console
         }
 
         pg_free_result($result);
+
+        return [
+            'columns' => $columns,
+            'rows' => $rows,
+            'rowCount' => $total,
+            'truncated' => $truncated,
+        ];
+    }
+
+    /**
+     * Run the statements on SQLite, one at a time, stopping at the first error.
+     *
+     * A read-only session needs nothing more here: its file was opened
+     * read-only ({@see Connection}). Another file is never brought in beside
+     * the one the session is for, and the database is not copied out to one.
+     *
+     * @param  list<Sql\Statement>  $statements
+     * @return array<string, mixed>
+     */
+    private function runSqlite(SqliteClient $client, array $statements): array
+    {
+        foreach ($statements as $statement) {
+            [$words] = Analyzer::words($statement->sql);
+
+            if (in_array($words[0] ?? '', ['ATTACH', 'DETACH'], true) || (($words[0] ?? '') === 'VACUUM' && in_array('INTO', $words, true))) {
+                throw new UserError(sprintf('Statement on line %d reaches another file, which is not available here.', $statement->line), 400);
+            }
+        }
+
+        $results = [];
+        $budget = self::RESPONSE_BUDGET;
+
+        foreach ($statements as $index => $statement) {
+            $started = hrtime(true);
+
+            try {
+                $sets = [$this->resultSqlite($client, $client->run($statement->sql), $budget)];
+            } catch (UserError|PDOException $e) {
+                $results[] = [
+                    'index' => $index,
+                    'line' => $statement->line,
+                    'sql' => self::excerpt($statement->sql),
+                    'error' => $e instanceof PDOException ? SqliteClient::message($e) : $e->getMessage(),
+                    'code' => 0,
+                ];
+
+                break;
+            }
+
+            $results[] = [
+                'index' => $index,
+                'line' => $statement->line,
+                'sql' => self::excerpt($statement->sql),
+                'ms' => round((hrtime(true) - $started) / 1e6, 1),
+                'sets' => $sets,
+                'warnings' => [],
+            ];
+        }
+
+        return [
+            'results' => $results,
+            'total' => count($statements),
+            'database' => SqliteClient::DATABASE,
+        ];
+    }
+
+    /**
+     * What one statement returned: its rows, read only as far as they are
+     * shown, or what it changed.
+     *
+     * @return array<string, mixed>
+     */
+    private function resultSqlite(SqliteClient $client, PDOStatement $result, int &$budget): array
+    {
+        $count = $result->columnCount();
+
+        if ($count === 0) {
+            $affected = max(0, $result->rowCount());
+            $result->closeCursor();
+
+            return ['affected' => $affected, 'insertId' => null, 'info' => null];
+        }
+
+        $columns = [];
+
+        for ($i = 0; $i < $count; $i++) {
+            $meta = $result->getColumnMeta($i) ?: [];
+            $type = strtolower((string) ($meta['sqlite:decl_type'] ?? $meta['native_type'] ?? ''));
+
+            $columns[] = [
+                'name' => (string) ($meta['name'] ?? ''),
+                'table' => (string) ($meta['table'] ?? ''),
+                'type' => $type,
+                'numeric' => preg_match('/int|real|floa|doub|num|dec/', $type) === 1,
+            ];
+        }
+
+        $rows = [];
+        $truncated = false;
+        $total = 0;
+
+        // One row past the limit says the result was cut; the rest is never
+        // stepped to.
+        while ($total <= $this->rowLimit && ($values = $result->fetch(PDO::FETCH_NUM)) !== false) {
+            $total++;
+
+            if (count($rows) >= $this->rowLimit || $budget <= 0) {
+                $truncated = true;
+
+                continue;
+            }
+
+            $row = [];
+
+            foreach ($values as $value) {
+                [$preview, $length] = Codec::preview(SqliteClient::text($value), $this->cellPreview);
+                $row[] = Codec::cell($preview, $length);
+                $budget -= $preview === null ? 4 : strlen($preview) + 8;
+            }
+
+            $rows[] = $row;
+        }
+
+        $result->closeCursor();
 
         return [
             'columns' => $columns,

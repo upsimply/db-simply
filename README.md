@@ -1,6 +1,6 @@
 # DB Simply
 
-A small, self-hosted web UI for MariaDB, MySQL and PostgreSQL, built to sit next to a hosting control panel the way phpMyAdmin does: the panel signs the user in with a one-time link, and the session connects to the one server the app is configured for, as the one database user the link was issued for.
+A small, self-hosted web UI for MariaDB, MySQL, PostgreSQL and SQLite, built to sit next to a hosting control panel the way phpMyAdmin does: the panel signs the user in with a one-time link, and the session connects to the one server the app is configured for, as the one database user the link was issued for.
 
 - Databases and tables with row counts, sizes, engine, collation and overhead
 - Browse any table page by page: sort by any column, filter with conditions, search every text column; long and binary values are shown safely, and opened in full on click
@@ -17,7 +17,7 @@ A small, self-hosted web UI for MariaDB, MySQL and PostgreSQL, built to sit next
 - Import `.sql` and `.sql.gz` files of any size: uploaded in chunks, run in slices of a few seconds each, and resumable past a failed statement
 - Read-only sessions, for support access
 - The URL records the database, table, tab, page, sort and filters, so a reload lands on the same view and every tab can work in a database of its own
-- No build step, no runtime dependencies: plain PHP 8.3+, mysqli or pgsql, and a vendored copy of Alpine.js
+- No build step, no runtime dependencies: plain PHP 8.3+, mysqli, pgsql or pdo_sqlite, and a vendored copy of Alpine.js
 
 ### PostgreSQL
 
@@ -25,10 +25,18 @@ On PostgreSQL, DB Simply covers the everyday work: databases and the tables of t
 
 Not yet on PostgreSQL, and hidden there: changing the structure, SQL dumps and imports (use `pg_dump` and `psql`/`pg_restore`), find and replace, functions and triggers as objects, and table maintenance.
 
+### SQLite
+
+With `DB_SIMPLY_DB_DRIVER=sqlite`, DB Simply opens one database file, the one `DB_SIMPLY_DB_DATABASE` names, for every session. There is no server and no database user: the file is opened as the user PHP runs as, so run the pool as the file's owner, and give each file an install (or a `DB_SIMPLY_HOME`) and a pool of its own. The sign-on's `user` is only a name, and its `password` is not used; `readonly` opens the file read-only.
+
+It covers what PostgreSQL does: browsing, sorting, filtering and searching rows, editing, inserting and deleting them by key, the structure read-only (columns, indexes, foreign keys, triggers and the stored `CREATE` statements), the SQL console (trigger bodies included), searching the database and CSV export. Foreign keys are enforced on every connection. A file that does not exist is refused, never created.
+
+Not on SQLite: changing the structure outside the console, SQL dumps and imports (use the `sqlite3` tool's `.dump` and `.read`), find and replace, table maintenance and the process list. The console refuses `ATTACH`, `DETACH` and `VACUUM INTO`, so a session stays in its one file.
+
 ## Requirements
 
-- PHP 8.3 or newer with the `mbstring`, `session` and `sodium` extensions, and `mysqli` for MariaDB and MySQL or `pgsql` for PostgreSQL
-- MariaDB 10.6+, MySQL 8.4+, or PostgreSQL 14+
+- PHP 8.3 or newer with the `mbstring`, `session` and `sodium` extensions, and `mysqli` for MariaDB and MySQL, `pgsql` for PostgreSQL or `pdo_sqlite` for SQLite
+- MariaDB 10.6+, MySQL 8.4+, PostgreSQL 14+, or SQLite 3.31+
 - A web server that serves only the `public/` directory
 
 ## Install
@@ -79,10 +87,10 @@ The settings that matter:
 
 | Variable | Purpose |
 | --- | --- |
-| `DB_SIMPLY_DB_DRIVER` | `mysql` for MariaDB and MySQL (the default), or `pgsql` for PostgreSQL. |
+| `DB_SIMPLY_DB_DRIVER` | `mysql` for MariaDB and MySQL (the default), `pgsql` for PostgreSQL, or `sqlite` for one SQLite file. |
 | `DB_SIMPLY_DB_HOST`, `DB_SIMPLY_DB_PORT` | The server every session connects to. The port defaults to the driver's own, 3306 or 5432. |
 | `DB_SIMPLY_DB_SOCKET` | A Unix socket to use instead of host and port. For PostgreSQL, the socket's directory, e.g. `/var/run/postgresql`. |
-| `DB_SIMPLY_DB_DATABASE` | PostgreSQL only: the database a session starts in when its sign-on names none. A PostgreSQL connection is to one database, and moving to another reconnects. Default `postgres`. |
+| `DB_SIMPLY_DB_DATABASE` | SQLite: the path of the database file. PostgreSQL: the database a session starts in when its sign-on names none. A PostgreSQL connection is to one database, and moving to another reconnects. Default `postgres`. Not used by MariaDB and MySQL. |
 | `DB_SIMPLY_DB_SSL`, `DB_SIMPLY_DB_SSL_CA`, `DB_SIMPLY_DB_SSL_VERIFY` | TLS to the server. |
 | `DB_SIMPLY_HIDDEN_DATABASES` | Databases never listed or opened in the browser, comma separated. Defaults to MariaDB's and MySQL's system schemas; on PostgreSQL set it to `postgres` (template databases and those the role cannot connect to are never listed). This tidies the list; it is not access control, see the security notes. |
 | `DB_SIMPLY_TOKEN_DIR` | Where the control panel drops sign-on tokens. Defaults to `storage/sso-tokens`. |
@@ -158,7 +166,7 @@ Without the binding, anyone given a link can open it, and whoever issued it can 
 
 ```sh
 php -S 127.0.0.1:8080 -t public     # with DB_SIMPLY_SESSION_SECURE=false in .env
-php tests/run.php                   # unit tests only; CI also runs them against MariaDB 10.6–11.4, MySQL 8.4 and PostgreSQL 16–18
+php tests/run.php                   # unit tests only; the SQLite tests among them, on a file of their own; CI also runs them against MariaDB 10.6–11.4, MySQL 8.4 and PostgreSQL 16–18
 ```
 
 The database tests need a server. They drop every table in the test database, so never point them at one holding data you care about:

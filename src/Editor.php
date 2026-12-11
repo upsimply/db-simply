@@ -201,7 +201,7 @@ final class Editor
 
         $deleted = 0;
 
-        $this->client->statement('START TRANSACTION');
+        $this->client->statement($this->client->beginTransaction());
 
         try {
             foreach ($conditions as $where) {
@@ -267,7 +267,7 @@ final class Editor
      */
     private function isBit(array $column): bool
     {
-        return $column['dataType'] === 'bit' && ! $this->client->isPostgres();
+        return $column['dataType'] === 'bit' && $this->client->isMysql();
     }
 
     /**

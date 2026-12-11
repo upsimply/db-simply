@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace DbSimply;
 
 use mysqli_sql_exception;
+use PDO;
+use PDOException;
 use PgSql\Connection as PgConnection;
 
 /**
@@ -13,7 +15,8 @@ use PgSql\Connection as PgConnection;
  * Where the connection goes -- the driver, host, port or socket, and TLS --
  * comes from the configuration only. The grant supplies nothing but the
  * credentials (and, on PostgreSQL, the database to start in), and the
- * server's own privileges decide what those can reach.
+ * server's own privileges decide what those can reach. An SQLite file has
+ * neither: the configuration names the file, and who PHP runs as decides.
  */
 final class Connection
 {
@@ -24,9 +27,71 @@ final class Connection
      */
     public function open(array $grant): Client
     {
-        return $this->config->get('db.driver') === Client::PGSQL
-            ? $this->openPostgres($grant)
-            : $this->openMysql($grant);
+        return match ($this->config->get('db.driver')) {
+            Client::PGSQL => $this->openPostgres($grant),
+            Client::SQLITE => $this->openSqlite($grant),
+            default => $this->openMysql($grant),
+        };
+    }
+
+    /**
+     * Open the SQLite file the configuration names.
+     *
+     * The grant brings no credentials a file could check: whoever PHP runs
+     * as either can open it or cannot. It still says whether the session is
+     * read-only, and such a session opens the file read-only, so nothing it
+     * runs can write whatever path the statement took.
+     *
+     * @param  array{readonly?: bool}  $grant
+     */
+    private function openSqlite(array $grant): Client
+    {
+        if (! extension_loaded('pdo_sqlite')) {
+            throw new UserError('The PHP pdo_sqlite extension is not installed.', 503);
+        }
+
+        $path = $this->config->get('db.database');
+
+        // Opening a file that is not there would create it.
+        if (! is_string($path) || $path === '' || ! is_file($path)) {
+            error_log('db-simply: the SQLite database file is missing');
+
+            throw new UserError('Could not open the database.', 503);
+        }
+
+        $readOnly = ($grant['readonly'] ?? false) === true;
+        // The driver's own constants moved to Pdo\Sqlite in PHP 8.4, and
+        // the old names are deprecated from 8.5.
+        $modern = class_exists(\Pdo\Sqlite::class);
+        $openFlags = constant($modern ? 'Pdo\\Sqlite::ATTR_OPEN_FLAGS' : 'PDO::SQLITE_ATTR_OPEN_FLAGS');
+        $flag = constant(($modern ? 'Pdo\\Sqlite::' : 'PDO::SQLITE_').($readOnly ? 'OPEN_READONLY' : 'OPEN_READWRITE'));
+
+        try {
+            $pdo = new PDO('sqlite:'.$path, null, null, [
+                PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                PDO::ATTR_STRINGIFY_FETCHES => true,
+                // How long a statement waits for another writer's lock.
+                PDO::ATTR_TIMEOUT => max(1, $this->config->int('db.timeout')),
+                $openFlags => $flag,
+            ]);
+
+            // Off unless asked for on every connection, and without it a
+            // deleted row leaves the rows that point at it behind.
+            $pdo->exec('PRAGMA foreign_keys = ON');
+
+            if ($readOnly) {
+                $pdo->exec('PRAGMA query_only = ON');
+            }
+
+            // A file that is not a database is only found out on first use.
+            $pdo->query('SELECT COUNT(*) FROM sqlite_master')->fetchAll();
+        } catch (PDOException $e) {
+            error_log('db-simply: opening the SQLite database failed: '.$e->getMessage());
+
+            throw new UserError('Could not open the database.', 503);
+        }
+
+        return new SqliteClient($pdo);
     }
 
     /**

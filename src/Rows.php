@@ -106,7 +106,7 @@ final class Rows
             if ($this->isLong($column)) {
                 $long[$index] = count($columns) + count($long);
                 $select[] = $this->client->previewExpression($quoted, $this->cellPreview, $column['dataType']);
-            } elseif ($column['dataType'] === 'bit' && ! $this->client->isPostgres()) {
+            } elseif ($column['dataType'] === 'bit' && $this->client->isMysql()) {
                 // BIT values are bytes on the wire; as numbers they read and edit.
                 $select[] = $quoted.' + 0';
             } else {

@@ -137,7 +137,7 @@ final class Export
      */
     public function csvTable(string $database, string $table, string $where = ''): void
     {
-        $mysql = ! $this->client->isPostgres();
+        $mysql = $this->client->isMysql();
         $columns = array_map(
             fn (array $column): string => $mysql && $column['dataType'] === 'bit'
                 ? $this->client->identifier($column['name']).' + 0 AS '.$this->client->identifier($column['name'])

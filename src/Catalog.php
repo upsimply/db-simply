@@ -8,7 +8,7 @@ namespace DbSimply;
  * What the signed-in user can see: databases, tables and their structure.
  *
  * The reading itself is the {@see Inspector\Inspector}'s for the server the
- * connection is to -- MariaDB and MySQL, or PostgreSQL -- so the shapes
+ * connection is to -- MariaDB and MySQL, PostgreSQL or SQLite -- so the shapes
  * handed on are the same whichever it is.
  *
  * It is also the gatekeeper for names. A database or table named by the
@@ -32,6 +32,7 @@ final class Catalog
     {
         $this->inspector = match (true) {
             $client instanceof PgsqlClient => new Inspector\PgsqlInspector($client),
+            $client instanceof SqliteClient => new Inspector\SqliteInspector($client),
             $client instanceof MysqlClient => new Inspector\MysqlInspector($client),
             default => throw new UserError('Unsupported database connection.', 500),
         };

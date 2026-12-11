@@ -69,7 +69,7 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
             <span class="pill" x-show="session.readonly">Read-only</span>
         </div>
         <div class="topbar-actions">
-            <button type="button" class="button ghost" @click="openProcesses()" :disabled="busy" title="Your queries running on the server">Processes</button>
+            <button type="button" class="button ghost" x-show="!session.server || session.server.engine !== 'sqlite'" @click="openProcesses()" :disabled="busy" title="Your queries running on the server">Processes</button>
             <form method="post" action="logout.php">
                 <input type="hidden" name="csrf" :value="csrf">
                 <button type="submit" class="button ghost" :disabled="busy">Sign out</button>

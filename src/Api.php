@@ -25,7 +25,7 @@ final class Api
 
     /**
      * Actions written for MariaDB and MySQL alone, and the feature each
-     * belongs to. On PostgreSQL they are refused here and hidden by the UI,
+     * belongs to. On PostgreSQL and SQLite they are refused here and hidden by the UI,
      * which reads the same list from the session's `features`.
      */
     private const array MYSQL_ONLY = [
@@ -89,8 +89,8 @@ final class Api
         $this->session->release();
 
         try {
-            if (isset(self::MYSQL_ONLY[$action]) && $this->client($grant)->isPostgres()) {
-                throw new UserError('This is not available on PostgreSQL yet.', 400);
+            if (isset(self::MYSQL_ONLY[$action]) && ! $this->client($grant)->isMysql()) {
+                throw new UserError('This is not available on '.$this->client($grant)->label().' yet.', 400);
             }
 
             return $this->dispatch($grant, $action, $query, $body);
@@ -318,14 +318,14 @@ final class Api
 
     /**
      * What the UI may offer on this server: everything on MariaDB and MySQL;
-     * on PostgreSQL, browsing, editing rows, the SQL console, search, CSV
-     * export and processes, which need no feature of their own.
+     * on PostgreSQL and SQLite, browsing, editing rows, the SQL console,
+     * search and CSV export, which need no feature of their own.
      *
      * @return list<string>
      */
     public static function features(Client $client): array
     {
-        return $client->isPostgres() ? [] : self::FEATURES;
+        return $client->isMysql() ? self::FEATURES : [];
     }
 
     /**
