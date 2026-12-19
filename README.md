@@ -41,12 +41,12 @@ Not on SQLite: changing the structure outside the console, SQL dumps and imports
 
 ## Install
 
-Download the zip from the [latest release](https://github.com/wpsimply/db-simply/releases/latest). It holds only the files a server needs, inside a single `db-simply/` directory:
+Download the zip from the [latest release](https://github.com/upsimply/db-simply/releases/latest). It holds only the files a server needs, inside a single `db-simply/` directory:
 
 ```sh
 version=0.4.0
-curl -fsSLO "https://github.com/wpsimply/db-simply/releases/download/v${version}/db-simply-${version}.zip"
-curl -fsSLO "https://github.com/wpsimply/db-simply/releases/download/v${version}/db-simply-${version}.zip.sha256"
+curl -fsSLO "https://github.com/upsimply/db-simply/releases/download/v${version}/db-simply-${version}.zip"
+curl -fsSLO "https://github.com/upsimply/db-simply/releases/download/v${version}/db-simply-${version}.zip.sha256"
 sha256sum -c "db-simply-${version}.zip.sha256"
 unzip -q "db-simply-${version}.zip" -d /var/www
 cd /var/www/db-simply && cp .env.example .env
@@ -57,12 +57,12 @@ Cloning the repository works too, but brings the tests and CI files along.
 ### With Composer
 
 ```sh
-composer create-project wpsimply/db-simply /var/www/db-simply
+composer create-project upsimply/db-simply /var/www/db-simply
 ```
 
 This installs the runtime files and leaves out the tests, examples and CI files, like the release zip. It also copies `.env.example` to `.env` and sets the storage directories to `0700`.
 
-To pin DB Simply in another project instead, `composer require wpsimply/db-simply`, and set `DB_SIMPLY_HOME` in the real environment (the PHP-FPM pool's `env[...]`) to a directory outside `vendor/` that holds `.env`, `config.php` and `storage/`. `DB_SIMPLY_HOME` can't be set in `.env`, because it decides where `.env` is read from.
+To pin DB Simply in another project instead, `composer require upsimply/db-simply`, and set `DB_SIMPLY_HOME` in the real environment (the PHP-FPM pool's `env[...]`) to a directory outside `vendor/` that holds `.env`, `config.php` and `storage/`. `DB_SIMPLY_HOME` can't be set in `.env`, because it decides where `.env` is read from.
 
 ### Permissions
 
@@ -206,7 +206,7 @@ The release workflow runs the test suite, then builds `db-simply-<version>.zip` 
 
 ## Roadmap
 
-- Integration with the WP Simply panel, replacing phpMyAdmin
+- Integration with the upsimply panel, replacing phpMyAdmin
 
 ## License
 

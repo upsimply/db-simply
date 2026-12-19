@@ -1,5 +1,5 @@
 {
-    "name": "wpsimply/db-simply",
+    "name": "upsimply/db-simply",
     "description": "A small, self-hosted web UI for MariaDB, MySQL, PostgreSQL and SQLite with one-time sign-on, built to sit next to a hosting control panel the way phpMyAdmin does.",
     "type": "project",
     "license": "MIT",
@@ -13,10 +13,10 @@
         "sso",
         "phpmyadmin"
     ],
-    "homepage": "https://github.com/wpsimply/db-simply",
+    "homepage": "https://github.com/upsimply/db-simply",
     "support": {
-        "issues": "https://github.com/wpsimply/db-simply/issues",
-        "source": "https://github.com/wpsimply/db-simply"
+        "issues": "https://github.com/upsimply/db-simply/issues",
+        "source": "https://github.com/upsimply/db-simply"
     },
     "require": {
         "php": ">=8.3",
