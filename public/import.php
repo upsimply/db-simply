@@ -40,7 +40,7 @@ $action = (string) ($_GET['action'] ?? '');
 
 try {
     if ($grant === null) {
-        throw new UserError('Your session has ended. Open DB Simply again from your control panel.', 401);
+        throw new UserError('Your session has ended. Open the database again from your control panel.', 401);
     }
 
     if ($grant['readonly']) {

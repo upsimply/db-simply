@@ -16,7 +16,7 @@ A small, self-hosted web UI for MariaDB, MySQL, PostgreSQL and SQLite, built to 
 - Export a database or some of its tables as an SQL dump (optionally gzipped), a table's rows or a query's result as CSV. A whole database takes its procedures, functions and events along. Exports stream, so their size is not limited by memory
 - Import `.sql` and `.sql.gz` files of any size: uploaded in chunks, run in slices of a few seconds each, and resumable past a failed statement
 - Read-only sessions, for support access
-- The URL records the database, table, tab, page, sort and filters, so a reload lands on the same view and every tab can work in a database of its own
+- The URL records the database, table, tab, page, sort and filters, so a reload lands on the same view, the browser's Back and Forward buttons step between the tables and tabs that were open, and every tab can work in a database of its own
 - No build step, no runtime dependencies: plain PHP 8.3+, mysqli, pgsql or pdo_sqlite, and a vendored copy of Alpine.js
 
 ### PostgreSQL

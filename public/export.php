@@ -14,18 +14,20 @@ $config = require dirname(__DIR__).'/bootstrap.php';
 
 db_simply_headers();
 
+$title = (string) $config->get('title');
+
 /**
  * Answer a failure that happened before anything was sent: a short page with
  * the reason and a way back, since the browser navigated here to download.
  */
-$fail = static function (string $message, int $status): never {
+$fail = static function (string $message, int $status) use ($title): never {
     http_response_code($status);
     header('Content-Type: text/html; charset=utf-8');
     $e = static fn (string $value): string => htmlspecialchars($value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 
-    echo '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">',
-        '<title>Export failed</title><link rel="stylesheet" href="assets/app.css"></head><body><main class="signed-out"><div class="card">',
-        '<h1>Export failed</h1><p>', $e($message), '</p><a class="button primary" href="./">Back to DB Simply</a></div></main></body></html>';
+    echo '<!doctype html><html lang="en" data-theme="light"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">',
+        '<title>Export Failed</title><link rel="stylesheet" href="assets/app.css"></head><body><main class="signed-out"><div class="signed-out-card">',
+        '<h1>Export Failed</h1><p>', $e($message), '</p><a class="btn btn--primary btn--sm" href="./">Back to ', $e($title), '</a></div></main></body></html>';
     exit;
 };
 
@@ -33,7 +35,7 @@ $session = new Session($config);
 $grant = $session->grant();
 
 if ($grant === null) {
-    $fail('Your session has ended. Open DB Simply again from your control panel.', 401);
+    $fail('Your session has ended. Open the database again from your control panel.', 401);
 }
 
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST' || ! $session->verifyCsrf($_POST['csrf'] ?? null)) {

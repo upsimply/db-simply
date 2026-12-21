@@ -86,12 +86,12 @@ final class TokenStore
         $binding = $payload['binding'] ?? null;
 
         if ($binding === null && $this->requireBinding) {
-            throw new UserError('This sign-on link was not issued to a browser. Open DB Simply again from your control panel.', 403);
+            throw new UserError('This sign-on link was not issued to a browser. Open the database again from your control panel.', 403);
         }
 
         // Spent either way: a link meant for another browser is not tried twice.
         if ($binding !== null && (! is_string($binding) || $proof === null || ! hash_equals($binding, self::binding($proof)))) {
-            throw new UserError('This sign-on link was issued to another browser. Open DB Simply again from your control panel.', 403);
+            throw new UserError('This sign-on link was issued to another browser. Open the database again from your control panel.', 403);
         }
 
         return self::validate($payload);

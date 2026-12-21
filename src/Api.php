@@ -63,7 +63,7 @@ final class Api
         $grant = $this->session->grant();
 
         if ($grant === null) {
-            throw new UserError('Your session has ended. Open DB Simply again from your control panel.', 401);
+            throw new UserError('Your session has ended. Open the database again from your control panel.', 401);
         }
 
         $isRead = in_array($action, self::READS, true);

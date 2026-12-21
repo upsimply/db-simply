@@ -37,8 +37,9 @@ printf '%s\n' "$version" > "$app/VERSION"
 mkdir -p "$app/storage/sessions" "$app/storage/sso-tokens" "$app/storage/imports"
 chmod 700 "$app/storage/sessions" "$app/storage/sso-tokens" "$app/storage/imports"
 
-# Nothing from a developer's machine or git may ride along.
-find "$app" \( -name '.git*' -o -name '.DS_Store' -o -name '*.swp' \) -exec rm -rf {} +
+# Nothing from a developer's machine or git may ride along: the Matter
+# heading font on a trial licence included, which may sit in public/assets/fonts.
+find "$app" \( -name '.git*' -o -name '.DS_Store' -o -name '*.swp' -o -name 'Matter-TRIAL-*' \) -exec rm -rf {} +
 
 archive="$out_dir/db-simply-$version.zip"
 rm -f "$archive"

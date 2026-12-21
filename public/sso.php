@@ -27,7 +27,7 @@ if (isset($_GET['start'])) {
     $issueUrl = $config->get('sso.issue_url');
 
     if (! is_string($issueUrl) || $issueUrl === '') {
-        $fail('Sign-on from DB Simply is not set up. Open DB Simply from your control panel.', 404);
+        $fail('Sign-on is not set up here. Open the database from your control panel.', 404);
     }
 
     $query = http_build_query([...array_diff_key($_GET, ['start' => true, 'binding' => true]), 'binding' => $session->startSignOn()]);

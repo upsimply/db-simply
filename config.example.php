@@ -64,7 +64,7 @@ return [
      */
     'panel_url' => null,
 
-    'title' => 'DB Simply',
+    'title' => 'upsimply database',
 
     'limits' => [
         // Rows per page when browsing a table.

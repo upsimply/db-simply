@@ -164,7 +164,7 @@ final class Connection
             // Access denied: the panel's credentials no longer work, which a
             // fresh sign-on from the panel repairs.
             if ($e->getCode() === 1045) {
-                throw new UserError('The database refused these credentials. Open DB Simply again from your control panel.', 401);
+                throw new UserError('The database refused these credentials. Open it again from your control panel.', 401);
             }
 
             error_log('db-simply: connection failed: '.$e->getMessage());
@@ -250,7 +250,7 @@ final class Connection
             $message = (string) $error;
 
             if (str_contains($message, 'password authentication failed') || str_contains($message, 'no pg_hba.conf entry')) {
-                throw new UserError('The database refused these credentials. Open DB Simply again from your control panel.', 401);
+                throw new UserError('The database refused these credentials. Open it again from your control panel.', 401);
             }
 
             if (str_contains($message, 'permission denied for database') || (str_contains($message, 'database "') && str_contains($message, 'does not exist'))) {

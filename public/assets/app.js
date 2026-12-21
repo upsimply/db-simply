@@ -1,5 +1,5 @@
 /*
- * DB Simply UI. Plain Alpine.js, no build step.
+ * DB Simply UI (upsimply database). Plain Alpine.js, no build step.
  *
  * Cells from the API are null, a string, {"$b64": "..."} for binary data, or
  * {"$t" | "$b64": "...", "len": n} for the start of a longer value.
@@ -25,7 +25,7 @@ document.addEventListener('alpine:init', () => {
 
     const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
-    const emptyEditor = () => ({ mode: 'edit', loading: false, fields: [], texts: {}, modes: {}, locked: {}, original: { texts: {}, modes: {} }, key: null });
+    const emptyEditor = () => ({ mode: 'edit', loading: false, discarding: false, fields: [], texts: {}, modes: {}, locked: {}, original: { texts: {}, modes: {} }, key: null });
 
     const TYPE_GROUPS = [
         ['Numbers', ['TINYINT', 'SMALLINT', 'MEDIUMINT', 'INT', 'BIGINT', 'DECIMAL', 'FLOAT', 'DOUBLE', 'BIT']],
@@ -105,6 +105,15 @@ document.addEventListener('alpine:init', () => {
 
     const emptyBrowse = () => ({ columns: [], rows: [], key: null, offset: 0, hasMore: false, total: null, exact: true, error: '' });
 
+    const SIZE_COLUMNS = ['rows', 'dataLength', 'indexLength', 'dataFree'];
+
+    // The database, table and tab the address last named: a change of these
+    // is a step that Back returns from.
+    let lastPlace = null;
+
+    // What held the keyboard before a dialog opened, to hand it back.
+    let focusBefore = null;
+
     Alpine.data('dbSimply', () => ({
         csrf: document.querySelector('meta[name="csrf-token"]').content,
         isMac: /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent),
@@ -115,8 +124,11 @@ document.addEventListener('alpine:init', () => {
         tables: [],
         tablesLoading: false,
         tableFilter: '',
+        tableSort: { column: 'name', dir: 'asc' },
         table: null,
         tab: 'tables',
+        // On a narrow screen one pane shows at a time: the tables, or what is open.
+        pane: 'list',
 
         // Browse: what is being edited, and what the grid is showing.
         search: '',
@@ -189,6 +201,10 @@ document.addEventListener('alpine:init', () => {
         async init() {
             const url = new URLSearchParams(window.location.search);
 
+            window.addEventListener('popstate', () => this.travel());
+            this.$watch('modal', (modal, before) => this.modalChanged(modal, before));
+            this.$watch('table', () => this.$nextTick(() => this.$refs.tables.querySelector('li.active')?.scrollIntoView({ block: 'nearest' })));
+
             try {
                 this.session = await this.api('session');
                 this.limit = this.session.limits.pageSize;
@@ -258,8 +274,49 @@ document.addEventListener('alpine:init', () => {
         },
 
         /**
-         * Write what the page is showing into its URL, replacing the history
-         * entry, so a reload lands on the same view. Run from x-effect.
+         * Step to the view the address names, after Back or Forward.
+         */
+        async travel() {
+            const url = new URLSearchParams(window.location.search);
+            const database = url.get('db');
+            const table = url.get('table');
+
+            this.urlReady = false;
+
+            if (!this.modalLocked()) {
+                this.modal = null;
+            }
+
+            try {
+                if (database !== this.db && this.databases.some((item) => item.name === database)) {
+                    this.db = database;
+                    await this.selectDatabase();
+                }
+
+                this.resetBrowse(table === this.table);
+
+                if (!table || !this.tables.some((item) => item.name === table)) {
+                    this.table = null;
+                    this.tab = 'tables';
+                    this.pane = 'list';
+                }
+
+                await this.restore(url);
+            } finally {
+                lastPlace = this.place();
+                this.urlReady = true;
+            }
+        },
+
+        place() {
+            return [this.db, this.table || '', this.tab].join('\n');
+        },
+
+        /**
+         * Write what the page is showing into its URL, so a reload lands on
+         * the same view. Another database, table or tab is a new history
+         * entry, which Back returns from; a search, a sort or a page rewrites
+         * the entry it is on. Run from x-effect.
          */
         syncUrl() {
             if (!this.urlReady) {
@@ -291,10 +348,17 @@ document.addEventListener('alpine:init', () => {
 
             const search = params.toString();
             const next = window.location.pathname + (search === '' ? '' : '?' + search);
+            const place = this.place();
 
             if (next !== window.location.pathname + window.location.search) {
-                window.history.replaceState(window.history.state, '', next);
+                if (lastPlace !== null && place !== lastPlace) {
+                    window.history.pushState(null, '', next);
+                } else {
+                    window.history.replaceState(window.history.state, '', next);
+                }
             }
+
+            lastPlace = place;
         },
 
         // ---- API ---------------------------------------------------------
@@ -374,6 +438,7 @@ document.addEventListener('alpine:init', () => {
             this.dbSearch = { ...this.dbSearch, result: null };
             this.table = null;
             this.tab = 'tables';
+            this.pane = 'list';
             this.tableFilter = '';
             this.sqlResults = [];
             this.resetBrowse();
@@ -407,20 +472,94 @@ document.addEventListener('alpine:init', () => {
             return needle === '' ? this.tables : this.tables.filter((item) => item.name.toLowerCase().includes(needle));
         },
 
+        /**
+         * The overview's tables in the order its headings ask for. The list
+         * at the side stays in the server's order.
+         */
+        overviewTables() {
+            const { column, dir } = this.tableSort;
+            const tables = this.filteredTables();
+
+            if (column === 'name' && dir === 'asc') {
+                return tables;
+            }
+
+            const sized = SIZE_COLUMNS.includes(column);
+            const sign = dir === 'desc' ? -1 : 1;
+            const value = (item) => {
+                if (sized) {
+                    return item.view || item[column] === null || item[column] === undefined ? null : Number(item[column]);
+                }
+
+                return item[column] ? String(item[column]) : null;
+            };
+
+            return [...tables].sort((a, b) => {
+                const x = value(a);
+                const y = value(b);
+
+                // What has no value comes last, whichever way the rest runs.
+                if (x === null || y === null) {
+                    return x === y ? a.name.localeCompare(b.name) : (x === null ? 1 : -1);
+                }
+
+                const order = sized ? x - y : x.localeCompare(y);
+
+                return order === 0 ? a.name.localeCompare(b.name) : order * sign;
+            });
+        },
+
+        /**
+         * Sizes start with the largest and names with A; a third press goes
+         * back to the tables by name.
+         */
+        sortTables(column) {
+            const first = SIZE_COLUMNS.includes(column) ? 'desc' : 'asc';
+
+            if (this.tableSort.column !== column) {
+                this.tableSort = { column, dir: first };
+            } else if (this.tableSort.dir === first) {
+                this.tableSort = { column, dir: first === 'asc' ? 'desc' : 'asc' };
+            } else {
+                this.tableSort = { column: 'name', dir: 'asc' };
+            }
+        },
+
+        tableSortMark(column) {
+            const { column: sorted, dir } = this.tableSort;
+
+            if (sorted !== column || (column === 'name' && dir === 'asc')) {
+                return '';
+            }
+
+            return dir === 'desc' ? '▼' : '▲';
+        },
+
+        /**
+         * Enter in the filter opens the table at the top of what it left.
+         */
+        openFirstMatch() {
+            const first = this.filteredTables()[0];
+
+            if (first && this.tableFilter.trim() !== '') {
+                this.openTable(first.name);
+            }
+        },
+
         currentTable() {
             return this.tables.find((item) => item.name === this.table) || null;
         },
 
         tablesStatus() {
             if (!this.db) {
-                return '';
+                return [];
             }
 
             const shown = this.filteredTables().length;
             const count = this.tables.length;
             const size = this.bytes(this.totalOf('dataLength') + this.totalOf('indexLength'));
 
-            return (shown === count ? `${count} table${count === 1 ? '' : 's'}` : `${shown} of ${count} tables`) + ` · ${size}`;
+            return [shown === count ? `${count} table${count === 1 ? '' : 's'}` : `${shown} of ${count} tables`, size];
         },
 
         totalOf(field) {
@@ -434,6 +573,7 @@ document.addEventListener('alpine:init', () => {
         openOverview() {
             this.table = null;
             this.tab = 'tables';
+            this.pane = 'detail';
             this.structure = null;
             this.loadTables();
         },
@@ -441,6 +581,7 @@ document.addEventListener('alpine:init', () => {
         closeTable() {
             this.table = null;
             this.tab = 'tables';
+            this.pane = 'list';
         },
 
         async openTable(name, { tab = 'browse', keepState = false } = {}) {
@@ -455,6 +596,7 @@ document.addEventListener('alpine:init', () => {
             }
 
             this.table = name;
+            this.pane = 'detail';
             await this.setTab(tab);
         },
 
@@ -477,13 +619,17 @@ document.addEventListener('alpine:init', () => {
             }
 
             this.tab = 'sql';
+            this.pane = 'detail';
             this.$nextTick(() => this.$refs.sqlEditor.focus());
         },
 
         // ---- Browse -------------------------------------------------------
 
-        resetBrowse() {
-            this.browse = emptyBrowse();
+        resetBrowse(keepRows = false) {
+            if (!keepRows) {
+                this.browse = emptyBrowse();
+            }
+
             this.search = '';
             this.appliedSearch = '';
             this.filters = [];
@@ -536,6 +682,84 @@ document.addEventListener('alpine:init', () => {
             this.appliedSearch = this.search.trim();
             this.offset = 0;
             this.loadRows();
+        },
+
+        clearSearch() {
+            this.search = '';
+
+            if (this.appliedSearch) {
+                this.applySearch();
+            }
+        },
+
+        /**
+         * Drop the search and the filters, back to every row.
+         */
+        showAllRows() {
+            this.search = '';
+            this.appliedSearch = '';
+            this.filters = [];
+            this.appliedFilters = [];
+            this.offset = 0;
+            this.loadRows();
+        },
+
+        /**
+         * The blank slate under a grid without rows: what it says, and the
+         * one way out of it that it offers.
+         */
+        emptyRows() {
+            if (this.offset > 0) {
+                return {
+                    title: 'No Rows on This Page',
+                    text: 'The rows end before this page starts.',
+                    action: 'Go to the First Page',
+                    run: () => {
+                        this.offset = 0;
+                        this.loadRows();
+                    },
+                };
+            }
+
+            if (this.appliedSearch || this.appliedFilters.length) {
+                const what = this.appliedSearch && this.appliedFilters.length
+                    ? 'Search and Filters'
+                    : (this.appliedSearch ? 'Search' : 'Filters');
+                const texts = {
+                    'Search': 'Try a different search, or clear it to see every row again.',
+                    'Filters': 'Loosen a condition, or clear the filters to see every row again.',
+                    'Search and Filters': 'Try a different search or loosen a condition, or clear both to see every row again.',
+                };
+
+                return {
+                    title: 'No Rows Match Your ' + what,
+                    text: texts[what],
+                    action: 'Clear ' + what,
+                    run: () => this.showAllRows(),
+                };
+            }
+
+            if (this.isView()) {
+                return { title: 'This View Has No Rows', text: 'Rows are listed here once the query behind the view finds some.', action: '', run: () => {} };
+            }
+
+            return {
+                title: 'This Table Has No Rows',
+                text: 'Rows are listed here once the table has some.',
+                action: this.canWrite() ? 'Insert Row' : '',
+                run: () => this.openInsert(),
+            };
+        },
+
+        /**
+         * The filters open with a first condition to fill in.
+         */
+        toggleFilters() {
+            this.filterOpen = !this.filterOpen;
+
+            if (this.filterOpen && this.filters.length === 0) {
+                this.addFilter();
+            }
         },
 
         addFilter() {
@@ -704,7 +928,7 @@ document.addEventListener('alpine:init', () => {
             const value = this.cell.value;
 
             if (value === null) {
-                return 'NULL';
+                return ['NULL'];
             }
 
             const parts = [];
@@ -719,7 +943,7 @@ document.addEventListener('alpine:init', () => {
                 parts.push(this.bytes(value.len));
             }
 
-            return parts.join(' · ');
+            return parts;
         },
 
         // ---- Structure ----------------------------------------------------
@@ -818,7 +1042,7 @@ document.addEventListener('alpine:init', () => {
 
                 if (data.confirm) {
                     this.confirmation = data.confirm;
-                    this.modalTitle = 'Run these statements?';
+                    this.modalTitle = 'Run These Statements?';
                     this.modal = 'confirm';
                     return;
                 }
@@ -880,7 +1104,7 @@ document.addEventListener('alpine:init', () => {
                 parts.push(set.info);
             }
 
-            return parts.join(' · ');
+            return parts;
         },
 
         rowCountLabel(set) {
@@ -941,7 +1165,7 @@ document.addEventListener('alpine:init', () => {
             }
 
             this.editor = { ...emptyEditor(), loading: true, key };
-            this.modalTitle = `Edit row in ${this.table}`;
+            this.modalTitle = `Edit Row in ${this.table}`;
             this.modal = 'row';
 
             try {
@@ -970,7 +1194,7 @@ document.addEventListener('alpine:init', () => {
 
         async openInsert() {
             this.editor = { ...emptyEditor(), mode: 'insert', loading: true };
-            this.modalTitle = `Insert a row into ${this.table}`;
+            this.modalTitle = `Insert a Row into ${this.table}`;
             this.modal = 'row';
 
             try {
@@ -983,11 +1207,21 @@ document.addEventListener('alpine:init', () => {
                     modes[field.name] = field.autoIncrement || field.default !== null ? 'default' : (field.nullable ? 'null' : 'value');
                 });
 
-                this.editor = { ...this.editor, loading: false, fields, texts, modes };
+                this.editor = { ...this.editor, loading: false, fields, texts, modes, original: { texts: { ...texts }, modes: { ...modes } } };
+                this.$nextTick(() => this.focusModal('[id^="field-"]'));
             } catch (error) {
                 this.modal = null;
                 this.fail(error);
             }
+        },
+
+        /**
+         * Whether the row editor holds anything that was not saved.
+         */
+        editorDirty() {
+            const { fields, texts, modes, original } = this.editor;
+
+            return fields.some((field) => texts[field.name] !== original.texts[field.name] || modes[field.name] !== original.modes[field.name]);
         },
 
         /**
@@ -1073,9 +1307,9 @@ document.addEventListener('alpine:init', () => {
             const key = this.editor.key;
 
             this.confirmDanger({
-                title: 'Delete this row?',
+                title: 'Delete This Row?',
                 message: `The row is removed from ${this.table} for good.`,
-                label: 'Delete row',
+                label: 'Delete Row',
                 run: () => this.deleteRows([key]),
             });
         },
@@ -1089,7 +1323,7 @@ document.addEventListener('alpine:init', () => {
             }
 
             this.confirmDanger({
-                title: `Delete ${keys.length} row${keys.length === 1 ? '' : 's'}?`,
+                title: `Delete ${keys.length} Row${keys.length === 1 ? '' : 's'}?`,
                 message: `The selected rows are removed from ${this.table} for good.`,
                 label: 'Delete',
                 run: () => this.deleteRows(keys),
@@ -1122,7 +1356,7 @@ document.addEventListener('alpine:init', () => {
         // ---- Table operations ---------------------------------------------
 
         confirmTableOperation(tables, operation) {
-            const list = tables.length === 1 ? tables[0] : `${tables.length} tables`;
+            const list = tables.length === 1 ? tables[0] : `${tables.length} Tables`;
             const text = {
                 empty: [`Empty ${list}?`, 'Every row is deleted, one by one, so triggers run and the auto-increment counter is kept.', 'Empty'],
                 truncate: [`Truncate ${list}?`, 'Every row is removed at once and the auto-increment counter starts again from 1.', 'Truncate'],
@@ -1440,7 +1674,7 @@ document.addEventListener('alpine:init', () => {
 
         async openColumn(name) {
             this.column = null;
-            this.modalTitle = name === null ? `Add a column to ${this.table}` : `Change column ${name}`;
+            this.modalTitle = name === null ? `Add a Column to ${this.table}` : `Change Column ${name}`;
             this.modal = 'column';
 
             try {
@@ -1512,7 +1746,7 @@ document.addEventListener('alpine:init', () => {
 
         openIndex() {
             this.indexForm = { kind: 'index', name: '', columns: [{ name: this.structure.columns[0].name, length: '' }] };
-            this.modalTitle = `Add an index to ${this.table}`;
+            this.modalTitle = `Add an Index to ${this.table}`;
             this.modal = 'index';
         },
 
@@ -1564,7 +1798,7 @@ document.addEventListener('alpine:init', () => {
                     this.blankColumn(),
                 ],
             };
-            this.modalTitle = `New table in ${this.db}`;
+            this.modalTitle = `New Table in ${this.db}`;
             this.modal = 'create-table';
             this.loadCollations();
         },
@@ -1655,7 +1889,7 @@ document.addEventListener('alpine:init', () => {
                 pairs: [{ column: this.structure.columns[0].name, referenced: '' }],
                 referencedColumns: [],
             };
-            this.modalTitle = `Add a foreign key to ${this.table}`;
+            this.modalTitle = `Add a Foreign Key to ${this.table}`;
             this.modal = 'foreign-key';
             this.loadReferencedColumns();
         },
@@ -1699,6 +1933,7 @@ document.addEventListener('alpine:init', () => {
         async openObjects() {
             this.table = null;
             this.tab = 'objects';
+            this.pane = 'detail';
             await this.loadObjects();
         },
 
@@ -1784,7 +2019,7 @@ document.addEventListener('alpine:init', () => {
 
         confirmDropObject(type, name) {
             this.confirmDanger({
-                title: `Drop the ${type} ${name}?`,
+                title: `Drop the ${type.charAt(0).toUpperCase() + type.slice(1)} ${name}?`,
                 message: `The ${type} is removed for good. Anything that uses it stops working.`,
                 label: 'Drop',
                 phrase: name,
@@ -1801,6 +2036,7 @@ document.addEventListener('alpine:init', () => {
         openSearch() {
             this.table = null;
             this.tab = 'search';
+            this.pane = 'detail';
             this.$nextTick(() => this.$refs.databaseSearch.focus());
         },
 
@@ -1863,7 +2099,7 @@ document.addEventListener('alpine:init', () => {
             const { search, replace } = this.replacer.preview;
 
             this.confirmDanger({
-                title: 'Replace everywhere?',
+                title: 'Replace Everywhere?',
                 message: `Every "${search}" in ${this.db} becomes "${replace}". This cannot be undone: if you have no backup, download one first.`,
                 label: 'Replace',
                 phrase: this.db,
@@ -1942,12 +2178,89 @@ document.addEventListener('alpine:init', () => {
 
         // ---- Modals and notices --------------------------------------------
 
-        closeModal() {
+        /**
+         * Close the dialog. Escape or a press beside it can be a slip, so with
+         * unsaved changes in the row editor those ask first.
+         */
+        closeModal(slip = false) {
             if (this.modalLocked()) {
                 return;
             }
 
+            if (slip && this.modal === 'row' && this.editorDirty()) {
+                this.editor.discarding = true;
+                return;
+            }
+
             this.modal = null;
+        },
+
+        /**
+         * A dialog takes the keyboard when it opens, and gives it back to what
+         * opened it when it closes.
+         */
+        modalChanged(modal, before) {
+            if (modal) {
+                if (!before) {
+                    focusBefore = document.activeElement;
+                }
+
+                this.$nextTick(() => this.focusModal());
+            } else if (focusBefore) {
+                if (focusBefore.isConnected) {
+                    focusBefore.focus();
+                }
+
+                focusBefore = null;
+            }
+        },
+
+        /**
+         * Put the keyboard in the dialog's first field, or on the dialog when
+         * it has none. A touch screen gets the dialog, so that it does not
+         * raise its keyboard unasked.
+         */
+        focusModal(fields = 'input:not([type="hidden"]):not([type="checkbox"]):not([type="file"]), textarea, select') {
+            const modal = this.$refs.modal;
+
+            if (!this.modal) {
+                return;
+            }
+
+            const field = window.matchMedia('(hover: hover)').matches
+                ? [...modal.querySelectorAll(fields)].find((element) => element.offsetParent !== null && !element.disabled && !element.readOnly)
+                : null;
+
+            (field || modal).focus();
+
+            if (field && field.tagName === 'INPUT') {
+                field.select();
+            }
+        },
+
+        /**
+         * Tab stays inside the open dialog.
+         */
+        trapFocus(event) {
+            const modal = this.$refs.modal;
+            const stops = [...modal.querySelectorAll('button, input:not([type="hidden"]), select, textarea, a[href]')]
+                .filter((element) => element.offsetParent !== null && !element.disabled);
+
+            if (stops.length === 0) {
+                event.preventDefault();
+                return;
+            }
+
+            const first = stops[0];
+            const last = stops[stops.length - 1];
+
+            if (event.shiftKey && [first, modal].includes(document.activeElement)) {
+                event.preventDefault();
+                last.focus();
+            } else if (!event.shiftKey && document.activeElement === last) {
+                event.preventDefault();
+                first.focus();
+            }
         },
 
         /**

@@ -1,6 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
-  <rect width="32" height="32" rx="7" fill="#0f766e"/>
-  <ellipse cx="16" cy="9.5" rx="8" ry="3" fill="#fff"/>
-  <path d="M8 9.5v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6c0 1.66-3.58 3-8 3s-8-1.34-8-3Z" fill="#fff" fill-opacity=".85"/>
-  <path d="M8 16.5v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6c0 1.66-3.58 3-8 3s-8-1.34-8-3Z" fill="#fff" fill-opacity=".7"/>
+<svg width="171" height="171" viewBox="0 0 171 171" fill="none" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g clip-path="url(#clip0_database)">
+<use xlink:href="#stroke0_database" fill="#69FF44"/>
+<use xlink:href="#stroke0_database" fill="url(#paint0_radial_database)" fill-opacity="0.79"/>
+</g>
+<defs>
+<radialGradient id="paint0_radial_database" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(163.688 9.0938) rotate(129.806) scale(142.05 142.123)">
+<stop offset="0.0913462" stop-color="#B7ED03"/>
+<stop offset="1" stop-color="#29BE04"/>
+</radialGradient>
+<clipPath id="clip0_database">
+<rect width="170.225" height="170.225" fill="white"/>
+</clipPath>
+<path id="stroke0_database" d="M170.261 156.533C170.261 164.067 164.154 170.174 156.621 170.174H110.958C103.425 170.174 97.3177 164.067 97.3177 156.533V72.7504H13.6407C6.10713 72.7504 0 66.6432 0 59.1097V13.6407C0 6.10714 6.10715 0 13.6407 0H156.621C164.154 0 170.261 6.10715 170.261 13.6407V156.533Z"/>
+</defs>
 </svg>

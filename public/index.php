@@ -15,16 +15,30 @@ $e = static fn (?string $value): string => htmlspecialchars((string) $value, ENT
 $title = (string) $config->get('title');
 $version = trim((string) @file_get_contents(dirname(__DIR__).'/VERSION')) ?: 'dev';
 $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
+$panelUrl = is_string($config->get('panel_url')) ? $config->get('panel_url') : '';
+// The logo is written into the page, so its letters can follow the theme.
+$logo = static fn (): string => (string) file_get_contents(__DIR__.'/assets/logo.svg');
+$icon = static fn (string $name): string => '<svg class="icon" aria-hidden="true"><use href="'.$e($asset('assets/icons.svg')).'#'.$name.'"/></svg>';
+// The theme chosen, kept in a cookie by preferences.js. The signed-out page
+// is the control panel's, which is the same in either.
+$theme = $grant === null ? 'light' : (in_array($_COOKIE['theme'] ?? null, ['light', 'dark'], true) ? $_COOKIE['theme'] : null);
 ?><!doctype html>
-<html lang="en">
+<html lang="en"<?= $theme === null ? '' : ' data-theme="'.$theme.'"' ?>>
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="robots" content="noindex, nofollow">
-    <title><?= $e($grant !== null ? $grant['label'].' · '.$title : $title) ?></title>
+    <title><?= $e($grant !== null ? $grant['label'].' - '.$title : $title) ?></title>
+    <meta name="application-name" content="<?= $e($title) ?>">
     <link rel="icon" href="<?= $e($asset('assets/icon.svg')) ?>" type="image/svg+xml">
+    <script src="<?= $e($asset('assets/preferences.js')) ?>"></script>
     <link rel="stylesheet" href="<?= $e($asset('assets/app.css')) ?>">
 <?php if ($grant !== null) { ?>
+<?php foreach (['inter-v20-latin_latin-ext-400', 'inter-v20-latin_latin-ext-500', 'inter-v20-latin_latin-ext-600', 'Matter-TRIAL-Regular'] as $font) { ?>
+<?php if (is_file(__DIR__.'/assets/fonts/'.$font.'.woff2')) { ?>
+    <link rel="preload" href="assets/fonts/<?= $font ?>.woff2" as="font" type="font/woff2" crossorigin>
+<?php } ?>
+<?php } ?>
     <meta name="csrf-token" content="<?= $e($session->csrf()) ?>">
     <script src="<?= $e($asset('assets/app.js')) ?>" defer></script>
     <script src="<?= $e($asset('assets/vendor/alpine.min.js')) ?>" defer></script>
@@ -33,26 +47,39 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
 <body>
 <?php if ($grant === null) { ?>
     <main class="signed-out">
-        <div class="card">
-            <h1><?= $e($title) ?></h1>
+        <div class="backdrop" aria-hidden="true">
+            <div class="backdrop-pattern">
+<?php for ($copy = 0; $copy < 4; $copy++) { ?>
+                <img src="<?= $e($asset('assets/backdrop.webp')) ?>" alt="" width="3989" height="2376" decoding="async">
+<?php } ?>
+            </div>
+        </div>
+        <header>
+            <div class="logo"><?= $logo() ?></div>
+        </header>
+        <div class="signed-out-card">
+            <h1>Sign In to Your Database</h1>
             <p>You are not signed in, or your session has ended.</p>
             <p class="muted">Open <?= $e($title) ?> again from your control panel to start a new session.</p>
-            <?php if (is_string($config->get('panel_url')) && $config->get('panel_url') !== '') { ?>
-                <a class="button primary" href="<?= $e($config->get('panel_url')) ?>" rel="noopener">Go to the control panel</a>
-            <?php } ?>
+<?php if ($panelUrl !== '') { ?>
+            <a class="btn btn--primary btn--sm" href="<?= $e($panelUrl) ?>" rel="noopener">Go to the Control Panel</a>
+<?php } ?>
         </div>
+        <footer>
+            <p>&copy; <?= date('Y') ?> upsimply. All rights reserved.</p>
+        </footer>
     </main>
 <?php } else { ?>
 <div class="app" x-data="dbSimply" x-cloak x-effect="syncUrl()" @keydown.window="shortcut($event)">
     <header class="topbar">
         <div class="brand">
-            <img src="<?= $e($asset('assets/icon.svg')) ?>" alt="" width="22" height="22">
-            <strong><?= $e($title) ?></strong>
-            <span class="target" x-text="session.label"></span>
+            <div class="logo"><?= $logo() ?></div>
+        </div>
+        <div class="topbar-main">
             <div class="menu db-picker" x-data="dbPicker" @click.outside="close()" @keydown.escape.stop="close(true)" x-show="databases.length">
                 <button type="button" class="db-crumb" x-ref="trigger" @click="toggle()" :disabled="busy" aria-haspopup="listbox" :aria-expanded="open ? 'true' : 'false'" title="Change database">
-                    <span x-text="db || 'Choose a database'"></span>
-                    <span class="caret" aria-hidden="true">▾</span>
+                    <span x-text="db || 'Choose a Database'"></span>
+                    <?= $icon('down') ?>
                 </button>
                 <div class="menu-items db-menu" x-show="open" x-transition.opacity>
                     <input type="search" x-ref="filter" x-model="query" @input="active = 0" @keydown.down.prevent="move(1)" @keydown.up.prevent="move(-1)" @keydown.enter.prevent="choose(matches()[active])"
@@ -66,34 +93,58 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                     <p class="empty" x-show="matches().length === 0">No databases match.</p>
                 </div>
             </div>
-            <span class="pill" x-show="session.readonly">Read-only</span>
+            <span class="pill" x-show="session.readonly">Read-Only</span>
         </div>
-        <div class="topbar-actions">
-            <button type="button" class="button ghost" x-show="!session.server || session.server.engine !== 'sqlite'" @click="openProcesses()" :disabled="busy" title="Your queries running on the server">Processes</button>
-            <form method="post" action="logout.php">
-                <input type="hidden" name="csrf" :value="csrf">
-                <button type="submit" class="button ghost" :disabled="busy">Sign out</button>
-            </form>
+        <div class="menu account" x-data="{ open: false }" @click.outside="open = false" @keydown.escape="open = false">
+            <button type="button" class="account-button" @click="open = !open" aria-haspopup="menu" :aria-expanded="open ? 'true' : 'false'" :title="session.label">
+                <span x-text="session.label"></span>
+                <?= $icon('down') ?>
+            </button>
+            <div class="menu-items right" x-show="open" x-transition.opacity.duration.150ms @click="$event.target.closest('.menu-switches') || (open = false)">
+                <div class="menu-heading">
+                    <strong x-text="session.label"></strong>
+                    <span class="muted" x-show="session.user" x-text="'Signed in as ' + session.user"></span>
+                    <span class="muted" x-show="session.server" x-text="session.server ? (session.server.label + ' ' + ((session.server.version || '').match(/^[\d.]+/) || [''])[0]).trim() : ''"></span>
+                </div>
+                <div class="menu-switches">
+                    <span>Theme</span>
+                    <div class="switch" role="group" aria-label="Theme">
+                        <button type="button" data-theme-choice="light" title="Light" aria-label="Light"><?= $icon('light-mode') ?></button>
+                        <button type="button" data-theme-choice="dark" title="Dark" aria-label="Dark"><?= $icon('dark-mode') ?></button>
+                    </div>
+                </div>
+                <div class="menu-group">
+                    <button type="button" x-show="!session.server || session.server.engine !== 'sqlite'" @click="openProcesses()" :disabled="busy" title="Your queries running on the server">Processes</button>
+                    <form method="post" action="logout.php">
+                        <input type="hidden" name="csrf" :value="csrf">
+                        <button type="submit" :disabled="busy">Sign Out</button>
+                    </form>
+                </div>
+            </div>
         </div>
     </header>
 
-    <main class="layout" :class="{ 'has-detail': table || tab === 'sql' }">
+    <main class="layout" :class="{ 'has-detail': pane === 'detail' }">
         <aside class="sidebar">
-            <form class="search" @submit.prevent>
-                <input type="search" x-ref="tableFilter" x-model="tableFilter" placeholder="Filter tables" aria-label="Filter tables" autocomplete="off" spellcheck="false">
+            <nav class="views" aria-label="Database">
+                <button type="button" class="view" :class="{ active: db && !table && tab !== 'sql' }" @click="openOverview()" :disabled="!db">Overview</button>
+                <button type="button" class="view" :class="{ active: db && !table && tab === 'sql' }" @click="openSql(null)" :disabled="!db">SQL</button>
+            </nav>
+
+            <form class="search search-field" @submit.prevent="openFirstMatch()">
+                <input type="search" x-ref="tableFilter" x-model="tableFilter" @keydown.escape="tableFilter = ''" placeholder="Filter tables" aria-label="Filter tables" autocomplete="off" spellcheck="false">
+                <kbd x-show="!tableFilter" title="Press / to filter the tables" aria-hidden="true">/</kbd>
+                <button type="button" class="btn btn--ghost btn--xs btn--icon" x-show="tableFilter" @click="tableFilter = ''; $refs.tableFilter.focus()" title="Clear the filter" aria-label="Clear the filter"><?= $icon('close') ?></button>
             </form>
 
-            <div class="toolbar">
-                <button type="button" class="button small" :class="{ active: !table && tab === 'tables' }" @click="openOverview()" :disabled="!db">Overview</button>
-                <button type="button" class="button small" :class="{ active: !table && tab === 'sql' }" @click="openSql(null)" :disabled="!db">SQL</button>
-                <button type="button" class="button small" @click="loadTables()" :disabled="busy || !db" :class="{ 'is-loading': tablesLoading }" title="Reload">Refresh</button>
+            <div class="tables-head" x-show="db">
+                <span class="list-status parts">
+                    <template x-for="part in tablesStatus()" :key="part"><span x-text="part"></span></template>
+                </span>
+                <button type="button" class="btn btn--ghost btn--sm btn--icon" @click="loadTables()" :disabled="busy || !db" :class="{ 'is-loading': tablesLoading }" title="Reload the tables" aria-label="Reload the tables"><?= $icon('refresh') ?></button>
             </div>
 
-            <div class="list-status">
-                <span x-text="tablesStatus()"></span>
-            </div>
-
-            <ul class="tables" aria-label="Tables" :aria-busy="tablesLoading ? 'true' : 'false'">
+            <ul class="tables" x-ref="tables" aria-label="Tables" :aria-busy="tablesLoading ? 'true' : 'false'">
                 <template x-for="item in filteredTables()" :key="item.name">
                     <li :class="{ active: table === item.name }">
                         <button type="button" class="table-row" @click="openTable(item.name)" :title="item.name">
@@ -114,18 +165,16 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
 
         <section class="detail" aria-live="polite">
             <div class="detail-head" x-show="db">
-                <button type="button" class="button ghost small back" @click="closeTable()">← Tables</button>
-                <h2 class="crumbs">
-                    <button type="button" class="link crumb" @click="openOverview()" x-text="db"></button>
-                    <template x-if="table">
-                        <span><span class="sep">/</span><span class="crumb current" x-text="table"></span></span>
-                    </template>
-                </h2>
+                <button type="button" class="btn btn--ghost btn--sm back" @click="closeTable()"><?= $icon('back') ?>Tables</button>
+                <div class="title">
+                    <button type="button" class="link crumb" x-show="table" @click="openOverview()" x-text="db" title="Back to the database"></button>
+                    <h1 x-text="table || db"></h1>
+                </div>
                 <div class="meta" x-show="table && currentTable()">
                     <template x-if="currentTable()">
                         <span class="meta-items">
                             <span x-show="currentTable().view">View</span>
-                            <span x-show="!currentTable().view" x-text="rowsLong(currentTable())"></span>
+                            <span x-show="!currentTable().view" x-text="rowsLong(currentTable())" :title="currentTable().rowsExact ? null : 'An estimate from the server'"></span>
                             <span x-show="!currentTable().view" x-text="bytes(currentTable().dataLength + currentTable().indexLength)"></span>
                             <span x-text="currentTable().engine"></span>
                             <span x-text="currentTable().collation"></span>
@@ -138,17 +187,26 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                         <button type="button" role="tab" :aria-selected="tab === 'structure'" @click="setTab('structure')">Structure</button>
                         <button type="button" role="tab" :aria-selected="tab === 'sql'" @click="setTab('sql')">SQL</button>
                     </div>
-                    <span class="spacer"></span>
-                    <button type="button" class="button small primary" x-show="canWrite() && !isView()" @click="openInsert()" :disabled="busy">Insert row</button>
+                    <div class="head-search" x-show="tab === 'browse'">
+                        <form class="search-field small" @submit.prevent="applySearch()">
+                            <input type="search" x-model="search" @keydown.escape="clearSearch()" placeholder="Search this table" aria-label="Search this table" autocomplete="off" spellcheck="false">
+                            <button type="submit" class="link field-action" x-show="search.trim() !== appliedSearch">Search</button>
+                            <button type="button" class="btn btn--ghost btn--xs btn--icon" x-show="search && search.trim() === appliedSearch" @click="clearSearch()" title="Clear the search" aria-label="Clear the search"><?= $icon('close') ?></button>
+                        </form>
+                        <button type="button" class="btn btn--outline btn--sm" @click="toggleFilters()" :class="{ 'is-active': appliedFilters.length }" :aria-expanded="filterOpen ? 'true' : 'false'" x-text="appliedFilters.length ? 'Filters (' + appliedFilters.length + ')' : 'Filter'"></button>
+                        <button type="button" class="btn btn--outline btn--sm btn--preloader" @click="loadRows()" :disabled="busy" :class="{ 'is-loading': rowsLoading }"><span class="preloader" aria-hidden="true"></span><span>Refresh</span></button>
+                    </div>
+                    <div class="head-actions">
+                    <button type="button" class="btn btn--primary btn--sm" x-show="canWrite() && !isView()" @click="openInsert()" :disabled="busy">Insert Row</button>
                     <div class="menu" x-data="{ open: false }" @click.outside="open = false">
-                        <button type="button" class="button small" @click="open = !open" :disabled="busy">Export</button>
+                        <button type="button" class="btn btn--outline btn--sm" @click="open = !open" :disabled="busy">Export</button>
                         <div class="menu-items right" x-show="open" x-transition.opacity @click="open = false">
-                            <button type="button" @click="openExport([table])" x-show="can('sql-dump')">SQL dump of this table…</button>
-                            <button type="button" @click="exportCsv()" x-text="appliedFilters.length || appliedSearch ? 'CSV of the matching rows' : 'CSV of all rows'"></button>
+                            <button type="button" @click="openExport([table])" x-show="can('sql-dump')">SQL Dump of This Table…</button>
+                            <button type="button" @click="exportCsv()" x-text="appliedFilters.length || appliedSearch ? 'CSV of the Matching Rows' : 'CSV of All Rows'"></button>
                         </div>
                     </div>
                     <div class="menu" x-data="{ open: false }" @click.outside="open = false" x-show="canWrite() && can('table-operations')">
-                        <button type="button" class="button small" @click="open = !open" :disabled="busy">Operations</button>
+                        <button type="button" class="btn btn--outline btn--sm" @click="open = !open" :disabled="busy">Operations</button>
                         <div class="menu-items right" x-show="open" x-transition.opacity @click="open = false">
                             <button type="button" @click="openRename()">Rename…</button>
                             <template x-if="!isView()">
@@ -159,19 +217,20 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                                     <button type="button" @click="maintain([table], 'check')">Check</button>
                                     <button type="button" @click="maintain([table], 'repair')">Repair</button>
                                     <hr>
-                                    <button type="button" class="danger" @click="confirmTableOperation([table], 'empty')">Empty (delete all rows)…</button>
+                                    <button type="button" class="danger" @click="confirmTableOperation([table], 'empty')">Empty (Delete All Rows)…</button>
                                     <button type="button" class="danger" @click="confirmTableOperation([table], 'truncate')">Truncate…</button>
                                 </div>
                             </template>
                             <hr>
-                            <button type="button" class="danger" @click="confirmTableOperation([table], 'drop')" x-text="isView() ? 'Drop view…' : 'Drop table…'"></button>
+                            <button type="button" class="danger" @click="confirmTableOperation([table], 'drop')" x-text="isView() ? 'Drop View…' : 'Drop Table…'"></button>
                         </div>
+                    </div>
                     </div>
                 </div>
                 <div class="head-row" x-show="!table">
                     <div class="tabs" role="tablist">
                         <button type="button" role="tab" :aria-selected="tab === 'tables'" @click="openOverview()">Tables</button>
-                        <button type="button" role="tab" :aria-selected="tab === 'objects'" @click="openObjects()" x-show="can('routines')">Routines &amp; events</button>
+                        <button type="button" role="tab" :aria-selected="tab === 'objects'" @click="openObjects()" x-show="can('routines')">Routines &amp; Events</button>
                         <button type="button" role="tab" :aria-selected="tab === 'search'" @click="openSearch()">Search</button>
                         <button type="button" role="tab" :aria-selected="tab === 'sql'" @click="openSql(null)">SQL</button>
                     </div>
@@ -179,11 +238,11 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                 <div class="head-row" x-show="!table && tab === 'tables'">
                     <span class="muted small" x-text="tableSelection.length ? tableSelection.length + ' selected' : 'Select tables to act on several at once.'"></span>
                     <span class="spacer"></span>
-                    <button type="button" class="button small" @click="openCreateTable()" x-show="canWrite() && can('structure-editing')" :disabled="busy">New table…</button>
-                    <button type="button" class="button small" @click="openImport()" x-show="canWrite() && can('import')" :disabled="busy">Import…</button>
-                    <button type="button" class="button small" @click="openExport(tableSelection)" x-show="can('sql-dump')" :disabled="busy || tables.length === 0" x-text="tableSelection.length ? 'Export selected…' : 'Export…'"></button>
+                    <button type="button" class="btn btn--outline btn--sm" @click="openCreateTable()" x-show="canWrite() && can('structure-editing')" :disabled="busy">New Table…</button>
+                    <button type="button" class="btn btn--outline btn--sm" @click="openImport()" x-show="canWrite() && can('import')" :disabled="busy">Import…</button>
+                    <button type="button" class="btn btn--outline btn--sm" @click="openExport(tableSelection)" x-show="can('sql-dump')" :disabled="busy || tables.length === 0" x-text="tableSelection.length ? 'Export Selected…' : 'Export…'"></button>
                     <div class="menu" x-data="{ open: false }" @click.outside="open = false" x-show="canWrite() && can('table-operations')">
-                        <button type="button" class="button small" @click="open = !open" :disabled="busy || tableSelection.length === 0">With selected</button>
+                        <button type="button" class="btn btn--outline btn--sm" @click="open = !open" :disabled="busy || tableSelection.length === 0">With Selected</button>
                         <div class="menu-items right" x-show="open" x-transition.opacity @click="open = false">
                             <button type="button" @click="maintain(tableSelection, 'optimize')">Optimize</button>
                             <button type="button" @click="maintain(tableSelection, 'analyze')">Analyze</button>
@@ -199,7 +258,7 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
 
             <div class="placeholder" x-show="!db && sessionReady">
                 <p>There is no database to show.</p>
-                <p class="muted small">Create one from your control panel, then open DB Simply again.</p>
+                <p class="muted small">Create one from your control panel, then open <?= $e($title) ?> again.</p>
             </div>
 
             <!-- Overview -->
@@ -209,18 +268,18 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                         <thead>
                             <tr>
                                 <th class="check-col"><input type="checkbox" :checked="tables.length > 0 && tableSelection.length === filteredTables().length" @change="tableSelection = $event.target.checked ? filteredTables().map((t) => t.name) : []" aria-label="Select all tables"></th>
-                                <th>Table</th>
-                                <th class="num">Rows</th>
-                                <th class="num">Data</th>
-                                <th class="num">Index</th>
-                                <th class="num">Overhead</th>
-                                <th>Engine</th>
-                                <th>Collation</th>
-                                <th>Updated</th>
+<?php foreach ([['name', 'Table', ''], ['rows', 'Rows', 'num'], ['dataLength', 'Data', 'num'], ['indexLength', 'Index', 'num'], ['dataFree', 'Overhead', 'num'], ['engine', 'Engine', ''], ['collation', 'Collation', ''], ['updated', 'Updated', '']] as [$column, $heading, $class]) { ?>
+                                <th<?= $class === '' ? '' : ' class="' . $class . '"' ?> :aria-sort="tableSort.column === '<?= $column ?>' ? (tableSort.dir === 'desc' ? 'descending' : 'ascending') : null">
+                                    <button type="button" class="sort" @click="sortTables('<?= $column ?>')" title="Sort by <?= $e(strtolower($heading)) ?>">
+                                        <span><?= $e($heading) ?></span>
+                                        <span class="sort-mark" x-text="tableSortMark('<?= $column ?>')"></span>
+                                    </button>
+                                </th>
+<?php } ?>
                             </tr>
                         </thead>
                         <tbody>
-                            <template x-for="item in filteredTables()" :key="item.name">
+                            <template x-for="item in overviewTables()" :key="item.name">
                                 <tr class="clickable" :class="{ selected: tableSelection.includes(item.name) }" @click="openTable(item.name)">
                                     <td class="check-col" @click.stop><input type="checkbox" :value="item.name" x-model="tableSelection" :aria-label="'Select ' + item.name"></td>
                                     <td><button type="button" class="link" x-text="item.name"></button> <span class="badge" x-show="item.view">view</span></td>
@@ -251,12 +310,6 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
 
             <!-- Browse -->
             <div x-show="table && tab === 'browse'" class="browse">
-                <form class="browse-bar" @submit.prevent="applySearch()">
-                    <input type="search" x-model="search" placeholder="Search this table" aria-label="Search this table" autocomplete="off" spellcheck="false">
-                    <button type="button" class="button small" @click="filterOpen = !filterOpen" :class="{ active: appliedFilters.length }" x-text="appliedFilters.length ? 'Filters (' + appliedFilters.length + ')' : 'Filter'"></button>
-                    <button type="button" class="button small" @click="loadRows()" :disabled="busy" :class="{ 'is-loading': rowsLoading }">Refresh</button>
-                </form>
-
                 <div class="filters" x-show="filterOpen" x-transition>
                     <template x-for="(filter, i) in filters" :key="i">
                         <div class="filter-row">
@@ -271,14 +324,14 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                                 </template>
                             </select>
                             <input type="text" x-model="filter.value" x-show="!['is null', 'is not null', 'is empty', 'is not empty'].includes(filter.operator)" :placeholder="['in', 'not in'].includes(filter.operator) ? 'a, b, c' : 'value'" aria-label="Value" spellcheck="false" @keydown.enter.prevent="applyFilters()">
-                            <button type="button" class="link danger" @click="filters.splice(i, 1)" aria-label="Remove condition">✕</button>
+                            <button type="button" class="btn btn--ghost btn--sm btn--icon" @click="filters.splice(i, 1)" aria-label="Remove condition" title="Remove condition"><?= $icon('close') ?></button>
                         </div>
                     </template>
                     <div class="filter-actions">
-                        <button type="button" class="link" @click="addFilter()">+ Add condition</button>
+                        <button type="button" class="link" @click="addFilter()">Add Condition</button>
                         <span class="spacer"></span>
-                        <button type="button" class="button small" @click="clearFilters()" :disabled="busy">Clear</button>
-                        <button type="button" class="button small primary" @click="applyFilters()" :disabled="busy">Apply</button>
+                        <button type="button" class="btn btn--outline btn--sm" @click="clearFilters()" :disabled="busy">Clear</button>
+                        <button type="button" class="btn btn--primary btn--sm" @click="applyFilters()" :disabled="busy">Apply</button>
                     </div>
                 </div>
 
@@ -286,9 +339,12 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
 
                 <div class="selection" x-show="selectedRows.length" x-transition>
                     <span x-text="selectedRows.length + ' selected'"></span>
+                    <button type="button" class="link" x-show="selectedRows.length === 1" @click="openEditor(selectedRows[0])" :disabled="busy">Edit</button>
                     <button type="button" class="link danger" @click="confirmDeleteRows()" :disabled="busy">Delete</button>
                     <button type="button" class="link" @click="selectedRows = []">Clear</button>
                 </div>
+
+                <p class="loading-line" x-show="rowsLoading && !browse.columns.length"><span class="spinner small"></span> Loading rows…</p>
 
                 <div class="table-wrap grid-wrap" :class="{ 'is-loading': rowsLoading }" x-show="browse.columns.length">
                     <table class="grid data">
@@ -306,6 +362,7 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                                         </button>
                                     </th>
                                 </template>
+                                <th class="fill"></th>
                             </tr>
                         </thead>
                         <tbody>
@@ -313,16 +370,29 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                                 <tr :class="{ selected: selectedRows.includes(r) }">
                                     <td class="row-actions" x-show="rowsEditable()">
                                         <input type="checkbox" :value="r" x-model.number="selectedRows" aria-label="Select row">
-                                        <button type="button" class="link" @click="openEditor(r)" :disabled="busy">Edit</button>
                                     </td>
                                     <template x-for="(cell, c) in row" :key="c">
                                         <td :class="cellClass(cell, browse.columns[c])" @click="rowsEditable() ? openEditor(r, browse.columns[c].name) : openCell(r, c)" x-text="cellText(cell)"></td>
                                     </template>
+                                    <td class="fill" :class="{ editable: rowsEditable() }" @click="rowsEditable() && openEditor(r)">
+                                        <div class="row-edit" x-show="rowsEditable()"><button type="button" class="btn btn--primary btn--xs" @mousedown.prevent :disabled="busy">Edit</button></div>
+                                    </td>
                                 </tr>
                             </template>
                         </tbody>
                     </table>
-                    <p class="empty" x-show="!rowsLoading && browse.rows.length === 0">No rows.</p>
+                    <div class="slate" x-show="!rowsLoading && !browse.error && browse.rows.length === 0">
+                        <div class="slate-art" aria-hidden="true">
+                            <div class="slate-row"><i></i><span></span></div>
+                            <div class="slate-row"><i></i><span></span></div>
+                            <div class="slate-row slate-row--front"><i></i><div><span></span><span></span></div></div>
+                        </div>
+                        <h3 x-text="emptyRows().title"></h3>
+                        <p x-text="emptyRows().text"></p>
+                        <div class="slate-actions" x-show="emptyRows().action">
+                            <button type="button" class="btn btn--outline btn--sm" @click="emptyRows().run()" :disabled="busy" x-text="emptyRows().action"></button>
+                        </div>
+                    </div>
                 </div>
 
                 <div class="pager" x-show="browse.columns.length">
@@ -335,8 +405,8 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                             </template>
                         </select>
                     </label>
-                    <button type="button" class="button small" @click="page(-1)" :disabled="busy || offset === 0">Previous</button>
-                    <button type="button" class="button small" @click="page(1)" :disabled="busy || !browse.hasMore">Next</button>
+                    <button type="button" class="btn btn--outline btn--sm" @click="page(-1)" :disabled="busy || offset === 0">Previous</button>
+                    <button type="button" class="btn btn--outline btn--sm" @click="page(1)" :disabled="busy || !browse.hasMore">Next</button>
                 </div>
             </div>
 
@@ -349,7 +419,7 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                             <span class="muted small">Definitions open in the SQL editor to be changed and run again.</span>
                             <span class="spacer"></span>
                             <div class="menu" x-data="{ open: false }" @click.outside="open = false">
-                                <button type="button" class="button small primary" @click="open = !open" :disabled="busy">New…</button>
+                                <button type="button" class="btn btn--primary btn--sm" @click="open = !open" :disabled="busy">New…</button>
                                 <div class="menu-items right" x-show="open" x-transition.opacity @click="open = false">
                                     <template x-for="kind in ['view', 'procedure', 'function', 'trigger', 'event']" :key="kind">
                                         <button type="button" @click="newObject(kind)" x-text="kind.charAt(0).toUpperCase() + kind.slice(1)"></button>
@@ -388,14 +458,14 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
             <div x-show="db && !table && tab === 'search'" class="search-db">
                 <div class="tabs mode-tabs" role="tablist" x-show="canWrite()">
                     <button type="button" role="tab" :aria-selected="searchMode === 'find'" @click="searchMode = 'find'">Find</button>
-                    <button type="button" role="tab" :aria-selected="searchMode === 'replace'" @click="searchMode = 'replace'" x-show="can('replace')">Find and replace</button>
+                    <button type="button" role="tab" :aria-selected="searchMode === 'replace'" @click="searchMode = 'replace'" x-show="can('replace')">Find and Replace</button>
                 </div>
 
                 <template x-if="searchMode === 'find'">
                     <div>
                 <form class="browse-bar" @submit.prevent="searchDatabase()">
                     <input type="search" x-ref="databaseSearch" x-model="dbSearch.term" placeholder="Find a value in every table, e.g. an old domain" aria-label="Search the database" autocomplete="off" spellcheck="false">
-                    <button type="submit" class="button small primary" :disabled="busy || !dbSearch.term.trim()" :class="{ 'is-loading': action === 'search' }">Search</button>
+                    <button type="submit" class="btn btn--primary btn--sm btn--preloader" :disabled="busy || !dbSearch.term.trim()" :class="{ 'is-loading': action === 'search' }"><span class="preloader" aria-hidden="true"></span><span>Search</span></button>
                 </form>
                 <p class="muted small">Text columns are searched for the value anywhere in them, number columns for the exact number.</p>
                 <template x-if="dbSearch.result">
@@ -425,7 +495,7 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                         <form class="replace-form" @submit.prevent="previewReplace()">
                             <label class="stack">Find <input type="text" x-model="replacer.search" placeholder="https://old.example.com" autocomplete="off" spellcheck="false" :disabled="replacer.running"></label>
                             <label class="stack">Replace with <input type="text" x-model="replacer.replace" placeholder="https://www.new-example.com" autocomplete="off" spellcheck="false" :disabled="replacer.running"></label>
-                            <button type="submit" class="button primary" :disabled="busy || !replacer.search" :class="{ 'is-loading': action === 'replace-preview' }">Preview</button>
+                            <button type="submit" class="btn btn--primary btn--sm btn--preloader" :disabled="busy || !replacer.search" :class="{ 'is-loading': action === 'replace-preview' }"><span class="preloader" aria-hidden="true"></span><span>Preview</span></button>
                         </form>
                         <p class="muted small">Matches exactly, capitals included, in every text column. Inside serialized PHP values (WordPress options, meta and widgets) the text is replaced without breaking them.</p>
 
@@ -438,11 +508,11 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                                             <strong class="mono" x-text="hit.table"></strong>
                                             <span class="muted small" x-text="hit.rows.toLocaleString() + ' row' + (hit.rows === 1 ? '' : 's')"></span>
                                             <span class="pill warn" x-show="!hit.editable">No row key: left alone</span>
-                                            <span class="muted small" x-show="replacer.changed[hit.table] !== undefined" x-text="'· ' + (replacer.changed[hit.table] || 0).toLocaleString() + ' changed'"></span>
+                                            <span class="muted small" x-show="replacer.changed[hit.table] !== undefined" x-text="(replacer.changed[hit.table] || 0).toLocaleString() + ' changed'"></span>
                                         </div>
                                         <template x-for="(sample, i) in hit.samples" :key="i">
                                             <div class="sample">
-                                                <span class="muted small mono" x-text="sample.column + (sample.serialized ? ' · serialized' : '')"></span>
+                                                <span class="muted small parts"><span class="mono" x-text="sample.column"></span><span x-show="sample.serialized">serialized</span></span>
                                                 <code class="before" x-text="sample.before"></code>
                                                 <code class="after" x-text="sample.after"></code>
                                             </div>
@@ -451,12 +521,12 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                                 </template>
                                 <p class="notice small" x-show="replacer.preview.skipped.length" x-text="'Time ran out before these tables were checked: ' + replacer.preview.skipped.join(', ') + '. They are still included when you replace.'"></p>
                                 <div class="replace-actions" x-show="replacer.preview.tables.length || replacer.preview.skipped.length">
-                                    <button type="button" class="button" @click="openExport([])" :disabled="replacer.running">Download a backup first…</button>
+                                    <button type="button" class="btn btn--outline btn--sm" @click="openExport([])" :disabled="replacer.running">Download a Backup First…</button>
                                     <span class="spacer"></span>
                                     <span class="muted small" x-show="replacer.running" x-text="'Replacing… ' + replacedTotal().toLocaleString() + ' rows changed so far'"></span>
                                     <span class="muted small" x-show="replacer.done" x-text="'Done: ' + replacedTotal().toLocaleString() + ' rows changed.'"></span>
-                                    <button type="button" class="button danger" x-show="replacer.running" @click="replacer.stop = true">Stop</button>
-                                    <button type="button" class="button danger-solid" x-show="!replacer.running && !replacer.done" @click="confirmReplace()" :disabled="busy">Replace everywhere</button>
+                                    <button type="button" class="btn btn--outline btn--danger btn--sm" x-show="replacer.running" @click="replacer.stop = true">Stop</button>
+                                    <button type="button" class="btn btn--danger btn--sm" x-show="!replacer.running && !replacer.done" @click="confirmReplace()" :disabled="busy">Replace Everywhere</button>
                                 </div>
                             </div>
                         </template>
@@ -472,21 +542,17 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                         <h3 class="with-action">
                             <span>Columns</span>
                             <span class="actions" x-show="structureEditable()">
-                                <button type="button" class="button small" @click="openTableOptions()" :disabled="busy">Table options…</button>
-                                <button type="button" class="button small primary" @click="openColumn(null)" :disabled="busy">Add column</button>
+                                <button type="button" class="btn btn--outline btn--sm" @click="openTableOptions()" :disabled="busy">Table Options…</button>
+                                <button type="button" class="btn btn--primary btn--sm" @click="openColumn(null)" :disabled="busy">Add Column</button>
                             </span>
                         </h3>
                         <div class="table-wrap">
                             <table class="grid">
-                                <thead><tr><th class="num">#</th><th x-show="structureEditable()"><span class="sr-only">Actions</span></th><th>Name</th><th>Type</th><th>Null</th><th>Default</th><th>Key</th><th>Extra</th><th>Collation</th><th>Comment</th></tr></thead>
+                                <thead><tr><th class="num">#</th><th>Name</th><th>Type</th><th>Null</th><th>Default</th><th>Key</th><th>Extra</th><th>Collation</th><th>Comment</th><th class="row-end" x-show="structureEditable()"><span class="sr-only">Actions</span></th></tr></thead>
                                 <tbody>
                                     <template x-for="(col, i) in structure.columns" :key="col.name">
                                         <tr>
                                             <td class="num" x-text="i + 1"></td>
-                                            <td class="nowrap" x-show="structureEditable()">
-                                                <button type="button" class="link" @click="openColumn(col.name)" :disabled="busy">Edit</button>
-                                                <button type="button" class="link danger" @click="reviewSchema({ operation: 'drop-column', name: col.name }, 'Drop column ' + col.name, true)" :disabled="busy || structure.columns.length === 1">Drop</button>
-                                            </td>
                                             <td class="mono strong" x-text="col.name"></td>
                                             <td class="mono" x-text="col.type"></td>
                                             <td x-text="col.nullable ? 'Yes' : 'No'"></td>
@@ -495,6 +561,12 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                                             <td class="small" x-text="col.extra"></td>
                                             <td class="small" x-text="col.collation || ''"></td>
                                             <td class="small" x-text="col.comment"></td>
+                                            <td class="row-end" x-show="structureEditable()">
+                                                <div class="row-edit">
+                                                    <button type="button" class="btn btn--primary btn--xs" @mousedown.prevent @click="openColumn(col.name)" :disabled="busy">Edit</button>
+                                                    <button type="button" class="btn btn--outline btn--danger btn--xs" @mousedown.prevent @click="reviewSchema({ operation: 'drop-column', name: col.name }, 'Drop Column ' + col.name, true)" :disabled="busy || structure.columns.length === 1">Drop</button>
+                                                </div>
+                                            </td>
                                         </tr>
                                     </template>
                                 </tbody>
@@ -504,13 +576,13 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                         <h3 class="with-action">
                             <span>Indexes</span>
                             <span class="actions" x-show="structureEditable()">
-                                <button type="button" class="button small" @click="openIndex()" :disabled="busy">Add index</button>
+                                <button type="button" class="btn btn--outline btn--sm" @click="openIndex()" :disabled="busy">Add Index</button>
                             </span>
                         </h3>
                         <p class="muted small" x-show="structure.indexes.length === 0">No indexes. Without a primary or unique key, rows of this table cannot be edited one by one.</p>
                         <div class="table-wrap" x-show="structure.indexes.length">
                             <table class="grid">
-                                <thead><tr><th>Name</th><th>Kind</th><th>Columns</th><th>Type</th><th x-show="structureEditable()"><span class="sr-only">Actions</span></th></tr></thead>
+                                <thead><tr><th>Name</th><th>Kind</th><th>Columns</th><th>Type</th><th class="row-end" x-show="structureEditable()"><span class="sr-only">Actions</span></th></tr></thead>
                                 <tbody>
                                     <template x-for="index in structure.indexes" :key="index.name">
                                         <tr>
@@ -518,8 +590,10 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                                             <td x-text="index.primary ? 'Primary' : (index.unique ? 'Unique' : 'Index')"></td>
                                             <td class="mono" x-text="index.columns.map((c) => c.name + (c.subPart ? '(' + c.subPart + ')' : '')).join(', ')"></td>
                                             <td x-text="index.type"></td>
-                                            <td class="nowrap" x-show="structureEditable()">
-                                                <button type="button" class="link danger" @click="reviewSchema({ operation: 'drop-index', name: index.name }, 'Drop index ' + index.name, true)" :disabled="busy">Drop</button>
+                                            <td class="row-end" x-show="structureEditable()">
+                                                <div class="row-edit">
+                                                    <button type="button" class="btn btn--outline btn--danger btn--xs" @mousedown.prevent @click="reviewSchema({ operation: 'drop-index', name: index.name }, 'Drop Index ' + index.name, true)" :disabled="busy">Drop</button>
+                                                </div>
                                             </td>
                                         </tr>
                                     </template>
@@ -530,15 +604,15 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                         <template x-if="structure.foreignKeys.length || structureEditable()">
                             <div>
                                 <h3 class="with-action">
-                                    <span>Foreign keys</span>
+                                    <span>Foreign Keys</span>
                                     <span class="actions" x-show="structureEditable()">
-                                        <button type="button" class="button small" @click="openForeignKey()" :disabled="busy">Add foreign key</button>
+                                        <button type="button" class="btn btn--outline btn--sm" @click="openForeignKey()" :disabled="busy">Add Foreign Key</button>
                                     </span>
                                 </h3>
                                 <p class="muted small" x-show="structure.foreignKeys.length === 0">No foreign keys.</p>
                                 <div class="table-wrap" x-show="structure.foreignKeys.length">
                                     <table class="grid">
-                                        <thead><tr><th>Name</th><th>Columns</th><th>References</th><th>On update</th><th>On delete</th><th x-show="structureEditable()"><span class="sr-only">Actions</span></th></tr></thead>
+                                        <thead><tr><th>Name</th><th>Columns</th><th>References</th><th>On update</th><th>On delete</th><th class="row-end" x-show="structureEditable()"><span class="sr-only">Actions</span></th></tr></thead>
                                         <tbody>
                                             <template x-for="key in structure.foreignKeys" :key="key.name">
                                                 <tr>
@@ -547,8 +621,10 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                                                     <td class="mono" x-text="(key.referencedDatabase !== db ? key.referencedDatabase + '.' : '') + key.referencedTable + ' (' + key.referencedColumns.join(', ') + ')'"></td>
                                                     <td x-text="key.onUpdate"></td>
                                                     <td x-text="key.onDelete"></td>
-                                                    <td class="nowrap" x-show="structureEditable()">
-                                                        <button type="button" class="link danger" @click="reviewSchema({ operation: 'drop-foreign-key', name: key.name }, 'Drop foreign key ' + key.name, true)" :disabled="busy">Drop</button>
+                                                    <td class="row-end" x-show="structureEditable()">
+                                                        <div class="row-edit">
+                                                            <button type="button" class="btn btn--outline btn--danger btn--xs" @mousedown.prevent @click="reviewSchema({ operation: 'drop-foreign-key', name: key.name }, 'Drop Foreign Key ' + key.name, true)" :disabled="busy">Drop</button>
+                                                        </div>
                                                     </td>
                                                 </tr>
                                             </template>
@@ -580,7 +656,7 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
 
                         <h3 class="with-action">
                             <span x-text="structure.table.view ? 'CREATE VIEW' : 'CREATE TABLE'"></span>
-                            <button type="button" class="button small" @click="copy(structure.create)">Copy</button>
+                            <button type="button" class="btn btn--outline btn--sm" @click="copy(structure.create)">Copy</button>
                         </h3>
                         <pre class="code" x-text="structure.create"></pre>
                     </div>
@@ -595,10 +671,10 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                               placeholder="SELECT * FROM …" @keydown="sqlKeydown($event)" @scroll="syncSqlScroll()" x-effect="paintSql(sql)"></textarea>
                 </div>
                 <div class="sql-bar">
-                    <button type="button" class="button primary" @click="runSql(false)" :disabled="busy || !sql.trim()" :class="{ 'is-loading': action === 'sql' }">Run</button>
-                    <button type="button" class="button" @click="explainSql()" :disabled="busy || !sql.trim()">Explain</button>
+                    <button type="button" class="btn btn--primary btn--sm btn--preloader" @click="runSql(false)" :disabled="busy || !sql.trim()" :class="{ 'is-loading': action === 'sql' }"><span class="preloader" aria-hidden="true"></span><span>Run</span></button>
+                    <button type="button" class="btn btn--outline btn--sm" @click="explainSql()" :disabled="busy || !sql.trim()">Explain</button>
                     <div class="menu" x-data="{ open: false }" @click.outside="open = false">
-                        <button type="button" class="button" @click="open = !open" :disabled="history.length === 0">History</button>
+                        <button type="button" class="btn btn--outline btn--sm" @click="open = !open" :disabled="history.length === 0">History</button>
                         <div class="menu-items wide" x-show="open" x-transition.opacity @click="open = false">
                             <template x-for="(entry, i) in history" :key="i">
                                 <button type="button" class="mono" @click="sql = entry" x-text="entry.length > 120 ? entry.slice(0, 120) + '…' : entry"></button>
@@ -613,23 +689,23 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                         <div class="result-head">
                             <span class="badge" x-text="'#' + (result.index + 1)"></span>
                             <code class="result-sql" x-text="result.sql"></code>
-                            <span class="muted small nowrap" x-text="'line ' + result.line + (result.ms !== undefined ? ' · ' + result.ms + ' ms' : '')"></span>
-                            <button type="button" class="button small" x-show="sqlResults.length === 1 && result.sets && result.sets.length === 1 && result.sets[0].columns" @click="exportQueryCsv()">Export CSV</button>
+                            <span class="muted small nowrap parts"><span x-text="'line ' + result.line"></span><span x-show="result.ms !== undefined" x-text="result.ms + ' ms'"></span></span>
+                            <button type="button" class="btn btn--outline btn--sm" x-show="sqlResults.length === 1 && result.sets && result.sets.length === 1 && result.sets[0].columns" @click="exportQueryCsv()">Export CSV</button>
                         </div>
                         <p class="error-text" x-show="result.error" x-text="result.error"></p>
                         <template x-for="(set, s) in (result.sets || [])" :key="s">
                             <div class="result-set">
                                 <template x-if="!set.columns">
-                                    <p class="muted small" x-text="affectedLabel(set)"></p>
+                                    <p class="muted small parts"><template x-for="part in affectedLabel(set)" :key="part"><span x-text="part"></span></template></p>
                                 </template>
                                 <template x-if="set.columns">
                                     <div>
                                         <div class="table-wrap grid-wrap">
                                             <table class="grid data">
-                                                <thead><tr><template x-for="(col, c) in set.columns" :key="c"><th :class="{ num: col.numeric }" :title="col.type" x-text="col.name"></th></template></tr></thead>
+                                                <thead><tr><template x-for="(col, c) in set.columns" :key="c"><th :class="{ num: col.numeric }" :title="col.type" x-text="col.name"></th></template><th class="fill"></th></tr></thead>
                                                 <tbody>
                                                     <template x-for="(row, r) in set.rows" :key="r">
-                                                        <tr><template x-for="(cell, c) in row" :key="c"><td :class="cellClass(cell, set.columns[c])" @click="showCell(cell, set.columns[c].name)" x-text="cellText(cell)"></td></template></tr>
+                                                        <tr><template x-for="(cell, c) in row" :key="c"><td :class="cellClass(cell, set.columns[c])" @click="showCell(cell, set.columns[c].name)" x-text="cellText(cell)"></td></template><td class="fill"></td></tr>
                                                     </template>
                                                 </tbody>
                                             </table>
@@ -652,11 +728,14 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
     </main>
 
     <!-- Modal -->
-    <div class="modal-backdrop" x-show="modal" x-transition.opacity @click.self="closeModal()" @keydown.escape.window="closeModal()">
-        <div class="modal" :class="{ wide: ['cell', 'row', 'create-table', 'review', 'definition', 'processes'].includes(modal) }" role="dialog" aria-modal="true" :aria-label="modalTitle" x-show="modal">
+    <div class="modal-backdrop" x-show="modal" x-transition.opacity @click.self="closeModal(true)" @keydown.escape.window="closeModal(true)">
+        <div class="modal" x-ref="modal" tabindex="-1" @keydown.tab="trapFocus($event)" :class="{ wide: ['cell', 'row', 'create-table', 'review', 'definition', 'processes'].includes(modal) }" role="dialog" aria-modal="true" :aria-label="modalTitle" x-show="modal">
             <header>
-                <h3 x-text="modalTitle"></h3>
-                <button type="button" class="link" @click="closeModal()" :disabled="modalLocked()" aria-label="Close">✕</button>
+                <div class="modal-heading">
+                    <h3 x-text="modalTitle"></h3>
+                    <p x-show="modal === 'processes'">Your connections to the database server, other than the one showing this list.</p>
+                </div>
+                <button type="button" class="btn btn--outline btn--sm btn--icon" @click="closeModal()" :disabled="modalLocked()" aria-label="Close" title="Close"><?= $icon('close') ?></button>
             </header>
 
             <!-- Cell -->
@@ -667,8 +746,8 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                         <button type="button" role="tab" :aria-selected="cell.view === 'raw'" @click="cell.view = 'raw'">Value</button>
                         <button type="button" role="tab" x-show="cell.pretty" :aria-selected="cell.view === 'pretty'" @click="cell.view = 'pretty'" x-text="cell.format === 'serialized' ? 'PHP (decoded)' : 'JSON (formatted)'"></button>
                     </div>
-                    <span class="format" x-text="cellMeta()"></span>
-                    <button type="button" class="button small" @click="copy(cell.view === 'pretty' ? cell.pretty : cellFullText(cell.value))" x-show="cell.value !== null">Copy</button>
+                    <span class="format parts"><template x-for="part in cellMeta()" :key="part"><span x-text="part"></span></template></span>
+                    <button type="button" class="btn btn--outline btn--sm" @click="copy(cell.view === 'pretty' ? cell.pretty : cellFullText(cell.value))" x-show="cell.value !== null">Copy</button>
                 </div>
                 <p class="notice" x-show="!cell.loading && cellTruncated(cell.value)">This value is longer than can be shown here, and is cut off.</p>
                 <pre class="code value" x-show="!cell.loading" :class="{ muted: cell.value === null }" x-text="cell.view === 'pretty' ? cell.pretty : cellFullText(cell.value)"></pre>
@@ -686,8 +765,8 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                     </template>
                 </ul>
                 <footer>
-                    <button type="button" class="button" @click="closeModal()">Cancel</button>
-                    <button type="button" class="button danger-solid" @click="closeModal(); runSql(true)">Run anyway</button>
+                    <button type="button" class="btn btn--outline btn--sm" @click="closeModal()">Cancel</button>
+                    <button type="button" class="btn btn--danger btn--sm" @click="closeModal(); runSql(true)">Run Anyway</button>
                 </footer>
             </div>
 
@@ -726,12 +805,18 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                         <p class="notice small" x-show="editor.locked[field.name]">This value is too long to edit here, and is left as it is.</p>
                     </div>
                 </template>
-                <footer class="spread" x-show="!editor.loading">
-                    <button type="button" class="button danger" x-show="editor.mode === 'edit'" @click="confirmDeleteRow()" :disabled="busy">Delete</button>
+                <footer class="spread" x-show="editor.discarding">
+                    <span x-text="editor.mode === 'edit' ? 'Discard your changes to this row?' : 'Discard this new row?'"></span>
                     <span class="spacer"></span>
-                    <button type="button" class="button" @click="closeModal()">Cancel</button>
-                    <button type="button" class="button" x-show="editor.mode === 'edit'" @click="saveRow(true)" :disabled="busy" :class="{ 'is-loading': action === 'duplicate' }">Save as new row</button>
-                    <button type="submit" class="button primary" :disabled="busy" :class="{ 'is-loading': action === 'save' }" x-text="editor.mode === 'edit' ? 'Save' : 'Insert'"></button>
+                    <button type="button" class="btn btn--outline btn--sm" @click="editor.discarding = false">Keep Editing</button>
+                    <button type="button" class="btn btn--outline btn--danger btn--sm" @click="closeModal()">Discard</button>
+                </footer>
+                <footer class="spread" x-show="!editor.loading && !editor.discarding">
+                    <button type="button" class="btn btn--outline btn--danger btn--sm" x-show="editor.mode === 'edit'" @click="confirmDeleteRow()" :disabled="busy">Delete</button>
+                    <span class="spacer"></span>
+                    <button type="button" class="btn btn--outline btn--sm" @click="closeModal()">Cancel</button>
+                    <button type="button" class="btn btn--outline btn--sm btn--preloader" x-show="editor.mode === 'edit'" @click="saveRow(true)" :disabled="busy" :class="{ 'is-loading': action === 'duplicate' }"><span class="preloader" aria-hidden="true"></span><span>Save as New Row</span></button>
+                    <button type="submit" class="btn btn--primary btn--sm btn--preloader" :disabled="busy" :class="{ 'is-loading': action === 'save' }"><span class="preloader" aria-hidden="true"></span><span x-text="editor.mode === 'edit' ? 'Save' : 'Insert'"></span></button>
                 </footer>
             </form>
 
@@ -784,8 +869,8 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                     </div>
                 </template>
                 <footer>
-                    <button type="button" class="button" @click="closeModal()">Cancel</button>
-                    <button type="submit" class="button primary" :disabled="busy || designLoading" :class="{ 'is-loading': action === 'preview' }">Review SQL</button>
+                    <button type="button" class="btn btn--outline btn--sm" @click="closeModal()">Cancel</button>
+                    <button type="submit" class="btn btn--primary btn--sm btn--preloader" :disabled="busy || designLoading" :class="{ 'is-loading': action === 'preview' }"><span class="preloader" aria-hidden="true"></span><span>Review SQL</span></button>
                 </footer>
             </form>
 
@@ -803,21 +888,21 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                     <label class="stack" x-show="indexForm.kind !== 'primary'">Name <input type="text" x-model="indexForm.name" spellcheck="false" maxlength="64" placeholder="Chosen by the server"></label>
                 </div>
                 <fieldset>
-                    <legend>Columns, in order</legend>
+                    <legend>Columns, in Order</legend>
                     <template x-for="(part, i) in indexForm.columns" :key="i">
                         <div class="index-part">
                             <select x-model="part.name" aria-label="Column">
                                 <template x-for="name in (structure ? structure.columns.map((c) => c.name) : [])" :key="name"><option :value="name" x-text="name" :selected="part.name === name"></option></template>
                             </select>
                             <input type="text" x-model="part.length" inputmode="numeric" placeholder="Prefix length" aria-label="Prefix length">
-                            <button type="button" class="link danger" @click="indexForm.columns.splice(i, 1)" x-show="indexForm.columns.length > 1" aria-label="Remove column">✕</button>
+                            <button type="button" class="btn btn--ghost btn--sm btn--icon" @click="indexForm.columns.splice(i, 1)" x-show="indexForm.columns.length > 1" aria-label="Remove column" title="Remove column"><?= $icon('close') ?></button>
                         </div>
                     </template>
-                    <button type="button" class="link add-part" @click="indexForm.columns.push({ name: structure.columns[0].name, length: '' })">+ Add column</button>
+                    <button type="button" class="link add-part" @click="indexForm.columns.push({ name: structure.columns[0].name, length: '' })">Add Column</button>
                 </fieldset>
                 <footer>
-                    <button type="button" class="button" @click="closeModal()">Cancel</button>
-                    <button type="submit" class="button primary" :disabled="busy" :class="{ 'is-loading': action === 'preview' }">Review SQL</button>
+                    <button type="button" class="btn btn--outline btn--sm" @click="closeModal()">Cancel</button>
+                    <button type="submit" class="btn btn--primary btn--sm btn--preloader" :disabled="busy" :class="{ 'is-loading': action === 'preview' }"><span class="preloader" aria-hidden="true"></span><span>Review SQL</span></button>
                 </footer>
             </form>
 
@@ -834,8 +919,8 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                     <label class="check wide"><input type="checkbox" x-model="optionsForm.convert"> Convert every text column to the new collation</label>
                 </div>
                 <footer>
-                    <button type="button" class="button" @click="closeModal()">Cancel</button>
-                    <button type="submit" class="button primary" :disabled="busy" :class="{ 'is-loading': action === 'preview' }">Review SQL</button>
+                    <button type="button" class="btn btn--outline btn--sm" @click="closeModal()">Cancel</button>
+                    <button type="submit" class="btn btn--primary btn--sm btn--preloader" :disabled="busy" :class="{ 'is-loading': action === 'preview' }"><span class="preloader" aria-hidden="true"></span><span>Review SQL</span></button>
                 </footer>
             </form>
 
@@ -853,7 +938,7 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                 <div class="table-wrap">
                     <table class="grid new-columns">
                         <thead><tr><th>Name</th><th>Type</th><th>Length</th><th>Default</th><th title="Allow NULL">Null</th><th title="Auto increment">Auto inc.</th><th title="Primary key">Key</th><th></th></tr></thead>
-                        <tbody>
+                        <tbody x-ref="newColumns">
                             <template x-for="(col, i) in newTable.columns" :key="i">
                                 <tr>
                                     <td><input type="text" x-model="col.name" spellcheck="false" aria-label="Column name" maxlength="64"></td>
@@ -869,7 +954,7 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                                     <td class="center"><input type="checkbox" x-model="col.nullable" aria-label="Allow NULL"></td>
                                     <td class="center"><input type="checkbox" x-model="col.autoIncrement" aria-label="Auto increment"></td>
                                     <td class="center"><input type="checkbox" x-model="col.primary" aria-label="Primary key"></td>
-                                    <td><button type="button" class="link danger" @click="newTable.columns.splice(i, 1)" x-show="newTable.columns.length > 1" aria-label="Remove column">✕</button></td>
+                                    <td><button type="button" class="btn btn--ghost btn--sm btn--icon" @click="newTable.columns.splice(i, 1)" x-show="newTable.columns.length > 1" aria-label="Remove column" title="Remove column"><?= $icon('close') ?></button></td>
                                 </tr>
                             </template>
                         </tbody>
@@ -877,10 +962,10 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                 </div>
                 <p class="muted small">Default: leave empty for none, write <code>NULL</code> or <code>CURRENT_TIMESTAMP</code>, or any value. For ENUM and SET, list the values separated by commas.</p>
                 <footer class="spread">
-                    <button type="button" class="link" @click="newTable.columns.push(blankColumn())">+ Add column</button>
+                    <button type="button" class="link" @click="newTable.columns.push(blankColumn()); $nextTick(() => $refs.newColumns.querySelector('tr:last-child input').focus())">Add Column</button>
                     <span class="spacer"></span>
-                    <button type="button" class="button" @click="closeModal()">Cancel</button>
-                    <button type="submit" class="button primary" :disabled="busy" :class="{ 'is-loading': action === 'preview' }">Review SQL</button>
+                    <button type="button" class="btn btn--outline btn--sm" @click="closeModal()">Cancel</button>
+                    <button type="submit" class="btn btn--primary btn--sm btn--preloader" :disabled="busy" :class="{ 'is-loading': action === 'preview' }"><span class="preloader" aria-hidden="true"></span><span>Review SQL</span></button>
                 </footer>
             </form>
 
@@ -889,8 +974,8 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                 <p class="small" x-text="review.destructive ? 'This throws data away and cannot be undone. Nothing has run yet.' : 'This is the statement that will run. Nothing has run yet.'"></p>
                 <pre class="code" x-text="review.sql"></pre>
                 <footer>
-                    <button type="button" class="button" @click="backFromReview()" :disabled="action === 'schema'" x-text="review.back ? 'Back' : 'Cancel'"></button>
-                    <button type="button" class="button" :class="[review.destructive ? 'danger-solid' : 'primary', action === 'schema' ? 'is-loading' : '']" @click="runSchema()" :disabled="busy">Run</button>
+                    <button type="button" class="btn btn--outline btn--sm" @click="backFromReview()" :disabled="action === 'schema'" x-text="review.back ? 'Back' : 'Cancel'"></button>
+                    <button type="button" class="btn btn--sm btn--preloader" :class="[review.destructive ? 'btn--danger' : 'btn--primary', action === 'schema' ? 'is-loading' : '']" @click="runSchema()" :disabled="busy"><span class="preloader" aria-hidden="true"></span><span>Run</span></button>
                 </footer>
             </div>
 
@@ -899,15 +984,23 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                 <p class="notice small" x-show="definition.sql === null">The server does not show this definition to you.</p>
                 <pre class="code" x-show="definition.sql !== null" x-text="definition.sql"></pre>
                 <footer>
-                    <button type="button" class="button" @click="copy(definition.sql)" x-show="definition.sql !== null">Copy</button>
-                    <button type="button" class="button primary" x-show="canWrite() && definition.sql !== null" @click="editDefinition(definition.type, definition.name, definition.sql)">Edit in SQL</button>
+                    <button type="button" class="btn btn--outline btn--sm" @click="copy(definition.sql)" x-show="definition.sql !== null">Copy</button>
+                    <button type="button" class="btn btn--primary btn--sm" x-show="canWrite() && definition.sql !== null" @click="editDefinition(definition.type, definition.name, definition.sql)">Edit in SQL</button>
                 </footer>
             </div>
 
             <!-- Processes -->
             <div x-show="modal === 'processes'">
-                <p class="muted small">Your connections to the database server, other than the one showing this list.</p>
-                <p class="empty" x-show="!processesLoading && processes.length === 0">Nothing else is running.</p>
+                <p class="loading-line" x-show="processesLoading && processes.length === 0"><span class="spinner small"></span> Loading…</p>
+                <div class="slate" x-show="!processesLoading && processes.length === 0">
+                    <div class="slate-art" aria-hidden="true">
+                        <div class="slate-row"><i></i><span></span></div>
+                        <div class="slate-row"><i></i><span></span></div>
+                        <div class="slate-row slate-row--front"><i></i><div><span></span><span></span></div></div>
+                    </div>
+                    <h4>Nothing Else Is Running</h4>
+                    <p>Queries from your site or from another tab are listed here while they run.</p>
+                </div>
                 <div class="table-wrap" x-show="processes.length">
                     <table class="grid">
                         <thead><tr><th class="num">Id</th><th>Database</th><th>Command</th><th class="num">Time</th><th>Query</th><th></th></tr></thead>
@@ -916,11 +1009,11 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                                 <tr>
                                     <td class="num" x-text="process.id"></td>
                                     <td class="mono" x-text="process.database || ''"></td>
-                                    <td x-text="process.command + (process.state ? ' · ' + process.state : '')"></td>
+                                    <td><span class="parts"><span x-text="process.command"></span><span class="muted" x-show="process.state" x-text="process.state"></span></span></td>
                                     <td class="num" x-text="process.seconds + ' s'"></td>
                                     <td class="mono pre process-query" x-text="process.query || ''"></td>
                                     <td class="nowrap">
-                                        <button type="button" class="link danger" x-show="process.query" @click="killProcess(process.id, false)" :disabled="busy">Stop query</button>
+                                        <button type="button" class="link danger" x-show="process.query" @click="killProcess(process.id, false)" :disabled="busy">Stop Query</button>
                                         <button type="button" class="link danger" @click="killProcess(process.id, true)" :disabled="busy">Disconnect</button>
                                     </td>
                                 </tr>
@@ -929,8 +1022,8 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                     </table>
                 </div>
                 <footer>
-                    <button type="button" class="button" @click="loadProcesses()" :disabled="busy" :class="{ 'is-loading': processesLoading }">Refresh</button>
-                    <button type="button" class="button primary" @click="closeModal()">Close</button>
+                    <button type="button" class="btn btn--outline btn--sm btn--preloader" @click="loadProcesses()" :disabled="busy" :class="{ 'is-loading': processesLoading }"><span class="preloader" aria-hidden="true"></span><span>Refresh</span></button>
+                    <button type="button" class="btn btn--primary btn--sm" @click="closeModal()">Close</button>
                 </footer>
             </div>
 
@@ -961,15 +1054,15 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                             <select x-model="pair.referenced" aria-label="Column it points to">
                                 <template x-for="name in foreignKey.referencedColumns" :key="name"><option :value="name" x-text="name" :selected="pair.referenced === name"></option></template>
                             </select>
-                            <button type="button" class="link danger" @click="foreignKey.pairs.splice(i, 1)" x-show="foreignKey.pairs.length > 1" aria-label="Remove pair">✕</button>
+                            <button type="button" class="btn btn--ghost btn--sm btn--icon" @click="foreignKey.pairs.splice(i, 1)" x-show="foreignKey.pairs.length > 1" aria-label="Remove pair" title="Remove pair"><?= $icon('close') ?></button>
                         </div>
                     </template>
-                    <button type="button" class="link add-part" @click="foreignKey.pairs.push({ column: structure.columns[0].name, referenced: foreignKey.referencedColumns[0] || '' })">+ Add column pair</button>
+                    <button type="button" class="link add-part" @click="foreignKey.pairs.push({ column: structure.columns[0].name, referenced: foreignKey.referencedColumns[0] || '' })">Add Column Pair</button>
                 </fieldset>
                 <p class="muted small">Both columns need the same type, and the column pointed to needs an index. InnoDB tables only.</p>
                 <footer>
-                    <button type="button" class="button" @click="closeModal()">Cancel</button>
-                    <button type="submit" class="button primary" :disabled="busy || foreignKey.referencedColumns.length === 0" :class="{ 'is-loading': action === 'preview' }">Review SQL</button>
+                    <button type="button" class="btn btn--outline btn--sm" @click="closeModal()">Cancel</button>
+                    <button type="submit" class="btn btn--primary btn--sm btn--preloader" :disabled="busy || foreignKey.referencedColumns.length === 0" :class="{ 'is-loading': action === 'preview' }"><span class="preloader" aria-hidden="true"></span><span>Review SQL</span></button>
                 </footer>
             </form>
 
@@ -980,8 +1073,8 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                     <input type="text" x-model="danger.typed" autocomplete="off" spellcheck="false" @keydown.enter.prevent="runDanger()">
                 </label>
                 <footer>
-                    <button type="button" class="button" @click="closeModal()" :disabled="action === 'danger'">Cancel</button>
-                    <button type="button" class="button danger-solid" @click="runDanger()" :disabled="busy || (Boolean(danger.phrase) && danger.typed !== danger.phrase)" :class="{ 'is-loading': action === 'danger' }" x-text="danger.label"></button>
+                    <button type="button" class="btn btn--outline btn--sm" @click="closeModal()" :disabled="action === 'danger'">Cancel</button>
+                    <button type="button" class="btn btn--danger btn--sm btn--preloader" @click="runDanger()" :disabled="busy || (Boolean(danger.phrase) && danger.typed !== danger.phrase)" :class="{ 'is-loading': action === 'danger' }"><span class="preloader" aria-hidden="true"></span><span x-text="danger.label"></span></button>
                 </footer>
             </div>
 
@@ -989,8 +1082,8 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
             <form x-show="modal === 'rename'" @submit.prevent="rename()">
                 <label class="stack">New name <input type="text" x-model="renameTo" required spellcheck="false" maxlength="64"></label>
                 <footer>
-                    <button type="button" class="button" @click="closeModal()">Cancel</button>
-                    <button type="submit" class="button primary" :disabled="busy || !renameTo.trim() || renameTo.trim() === table" :class="{ 'is-loading': action === 'rename' }">Rename</button>
+                    <button type="button" class="btn btn--outline btn--sm" @click="closeModal()">Cancel</button>
+                    <button type="submit" class="btn btn--primary btn--sm btn--preloader" :disabled="busy || !renameTo.trim() || renameTo.trim() === table" :class="{ 'is-loading': action === 'rename' }"><span class="preloader" aria-hidden="true"></span><span>Rename</span></button>
                 </footer>
             </form>
 
@@ -1006,7 +1099,7 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                         </tbody>
                     </table>
                 </div>
-                <footer><button type="button" class="button" @click="closeModal()">Close</button></footer>
+                <footer><button type="button" class="btn btn--outline btn--sm" @click="closeModal()">Close</button></footer>
             </div>
 
             <!-- Export -->
@@ -1019,8 +1112,8 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                 </fieldset>
                 <label class="check"><input type="checkbox" x-model="exportOptions.gzip"> Compress (.sql.gz)</label>
                 <footer>
-                    <button type="button" class="button" @click="closeModal()">Cancel</button>
-                    <button type="submit" class="button primary" :disabled="!exportOptions.structure && !exportOptions.data">Download</button>
+                    <button type="button" class="btn btn--outline btn--sm" @click="closeModal()">Cancel</button>
+                    <button type="submit" class="btn btn--primary btn--sm" :disabled="!exportOptions.structure && !exportOptions.data">Download</button>
                 </footer>
             </form>
 
@@ -1032,8 +1125,8 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                         <input type="file" x-ref="importFile" accept=".sql,.gz,application/sql,application/gzip" required>
                         <p class="muted small" x-text="'Up to ' + bytes(session.import ? session.import.maxBytes : 0) + '.'"></p>
                         <footer>
-                            <button type="button" class="button" @click="closeModal()">Cancel</button>
-                            <button type="submit" class="button primary">Import</button>
+                            <button type="button" class="btn btn--outline btn--sm" @click="closeModal()">Cancel</button>
+                            <button type="submit" class="btn btn--primary btn--sm">Import</button>
                         </footer>
                     </form>
                 </template>
@@ -1049,9 +1142,9 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
                             </div>
                         </template>
                         <footer>
-                            <button type="button" class="button danger" x-show="!['done', 'failed', 'cancelled'].includes(importJob.state)" @click="cancelImport()">Stop</button>
-                            <button type="button" class="button" x-show="importJob.state === 'failed' && importJob.canSkip" @click="skipImport()">Skip this statement and continue</button>
-                            <button type="button" class="button primary" x-show="['done', 'failed', 'cancelled'].includes(importJob.state)" @click="closeImport()">Close</button>
+                            <button type="button" class="btn btn--outline btn--danger btn--sm" x-show="!['done', 'failed', 'cancelled'].includes(importJob.state)" @click="cancelImport()">Stop</button>
+                            <button type="button" class="btn btn--outline btn--sm" x-show="importJob.state === 'failed' && importJob.canSkip" @click="skipImport()">Skip This Statement and Continue</button>
+                            <button type="button" class="btn btn--primary btn--sm" x-show="['done', 'failed', 'cancelled'].includes(importJob.state)" @click="closeImport()">Close</button>
                         </footer>
                     </div>
                 </template>
@@ -1070,9 +1163,12 @@ $asset = static fn (string $path): string => $path.'?v='.rawurlencode($version);
     </div>
 
     <div class="session-ended" x-show="signedOut">
-        <div class="card">
-            <h3>Your session has ended</h3>
+        <div class="card" role="alertdialog" aria-modal="true" aria-labelledby="session-ended-title">
+            <h2 id="session-ended-title">Your Session Has Ended</h2>
             <p>Open <?= $e($title) ?> again from your control panel to continue.</p>
+<?php if ($panelUrl !== '') { ?>
+            <a class="btn btn--primary btn--sm" href="<?= $e($panelUrl) ?>" rel="noopener">Go to the Control Panel</a>
+<?php } ?>
         </div>
     </div>
 </div>

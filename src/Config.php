@@ -112,7 +112,7 @@ final class Config
                 'lifetime' => 28800,
             ],
             'panel_url' => null,
-            'title' => 'DB Simply',
+            'title' => 'upsimply database',
             'limits' => [
                 'page_size' => 50,
                 'cell_preview' => 1024,
