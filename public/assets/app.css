@@ -784,6 +784,21 @@ pre.code {
     content: ""; position: fixed; inset: 0;
     background: var(--backdrop); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px);
 }
+/*
+ * The blurred layer fades by its own opacity. Under a parent that fades, a
+ * browser leaves the blur out until the fade is over, and it flashes in.
+ */
+.modal-backdrop::before { animation: backdrop-in .3s cubic-bezier(0, 0, .2, 1); }
+/*
+ * Closing: the script keeps the dialog for as long as the time set here,
+ * while the layer fades away. Opening has a class of its own with nothing to
+ * it: with one, the script calls off a close that is still under way, which
+ * would otherwise end by hiding the dialog that has just opened.
+ */
+.modal-backdrop.is-leaving { transition: opacity .2s; pointer-events: none; }
+.modal-backdrop.is-leaving::before { animation: backdrop-out .2s cubic-bezier(.4, 0, 1, 1) forwards; }
+@keyframes backdrop-in { from { opacity: 0; } }
+@keyframes backdrop-out { to { opacity: 0; } }
 /* Never taller than the window: what is inside scrolls, and the heading and the buttons stay in view. */
 .modal {
     position: relative; display: flex; flex-direction: column; width: min(560px, 100%); min-width: 0; max-height: calc(100dvh - 64px);
@@ -950,6 +965,6 @@ table.new-columns tbody tr:hover td { background: none; }
 
 @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { transition-duration: .01ms !important; }
-    .modal, .session-ended .card, .toast, .backdrop-pattern { animation: none; }
+    .modal, .modal-backdrop::before, .session-ended .card, .toast, .backdrop-pattern { animation: none; }
     .spinner, .preloader::after { animation-duration: 2s; }
 }

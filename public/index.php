@@ -728,7 +728,7 @@ $theme = $grant === null ? 'light' : (in_array($_COOKIE['theme'] ?? null, ['ligh
     </main>
 
     <!-- Modal -->
-    <div class="modal-backdrop" x-show="modal" x-transition.opacity @click.self="closeModal(true)" @keydown.escape.window="closeModal(true)">
+    <div class="modal-backdrop" x-show="modal" x-transition:enter="is-entering" x-transition:leave="is-leaving" @click.self="closeModal(true)" @keydown.escape.window="closeModal(true)">
         <div class="modal" x-ref="modal" tabindex="-1" @keydown.tab="trapFocus($event)" :class="{ wide: ['cell', 'row', 'create-table', 'review', 'definition', 'processes'].includes(modal) }" role="dialog" aria-modal="true" :aria-label="modalTitle" x-show="modal">
             <header>
                 <div class="modal-heading">
