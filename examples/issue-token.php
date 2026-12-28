@@ -45,6 +45,7 @@ file_put_contents($tokenDir.'/'.$token, json_encode([
     'database' => 'acct42_shop',      // optional: open this database
     'label' => 'example.com',         // optional: shown in the header
     'readonly' => false,              // optional: true for read-only access
+    'account' => 'acct42',            // optional: the account's lasting name, where the user changes
     'binding' => $binding,            // the browser the token is for
 ]));
 umask($umask);

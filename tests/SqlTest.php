@@ -119,6 +119,8 @@ final class SqlTest extends TestCase
             'WITH x AS (SELECT 1) SELECT * FROM x',
             'ANALYZE SELECT 1',
             "SELECT 'INSERT INTO t' AS s",
+            "WITH x AS (SELECT 'DELETE' AS verb) SELECT * FROM x",
+            'SELECT (updated_at) FROM t',
         ] as $sql) {
             self::assertTrue(Analyzer::analyze($sql)['readOnly'], "Expected read-only: {$sql}");
         }
@@ -127,6 +129,12 @@ final class SqlTest extends TestCase
             'INSERT INTO t VALUES (1)',
             'SELECT * FROM t INTO OUTFILE "/tmp/x"',
             'WITH x AS (SELECT 1) DELETE FROM t',
+            // PostgreSQL: a common table expression that changes rows.
+            'WITH a AS (SELECT 1), d AS (DELETE FROM t RETURNING *) SELECT * FROM d',
+            'with moved as (update t set a = 1 returning *) select * from moved',
+            'WITH m AS (MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DO NOTHING RETURNING *) SELECT * FROM m',
+            'SELECT * FROM (WITH d AS (INSERT INTO t VALUES (1) RETURNING *) SELECT * FROM d) AS x',
+            'EXPLAIN ANALYZE WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d',
             'ANALYZE UPDATE t SET a = 1',
             'EXPLAIN ANALYZE DELETE FROM t',
             'SET SESSION TRANSACTION READ WRITE',

@@ -30,6 +30,8 @@ namespace DbSimply;
  *   password  optional  its password
  *   database  optional  database to open straight away
  *   label     optional  name shown in the header
+ *   account   optional  the account's lasting name, where the user is made
+ *                       anew for every sign-on: letters, digits, _ . and -
  *   readonly  optional  true to allow reading only
  *   binding   optional  the hash sso.php?start sent to the panel
  *   target    optional  the socket to connect through, where db.target_dir is set
@@ -52,14 +54,22 @@ final class TokenStore
     }
 
     /**
+     * Whether a string has the shape of a token, whatever becomes of it.
+     */
+    public static function isWellFormed(string $token): bool
+    {
+        return preg_match('/^[a-f0-9]{32,128}$/D', $token) === 1;
+    }
+
+    /**
      * Spend a token and return the session it grants.
      *
      * @param  ?string  $proof  the sign-on proof this browser holds, if any
-     * @return array{user: string, password: ?string, database: ?string, label: string, readonly: bool, target: ?string, driver: ?string}
+     * @return array{user: string, password: ?string, database: ?string, label: string, readonly: bool, account: ?string, target: ?string, driver: ?string}
      */
     public function consume(string $token, ?string $proof = null): array
     {
-        if (preg_match('/^[a-f0-9]{32,128}$/', $token) !== 1) {
+        if (! self::isWellFormed($token)) {
             throw new UserError('Invalid sign-on link.', 403);
         }
 
@@ -115,7 +125,7 @@ final class TokenStore
 
     /**
      * @param  array<mixed>  $payload
-     * @return array{user: string, password: ?string, database: ?string, label: string, readonly: bool, target: ?string, driver: ?string}
+     * @return array{user: string, password: ?string, database: ?string, label: string, readonly: bool, account: ?string, target: ?string, driver: ?string}
      */
     public static function validate(array $payload): array
     {
@@ -135,15 +145,24 @@ final class TokenStore
             $database = null;
         }
 
+        // The account decides which session and which limits the sign-on
+        // gets, so one that is not a name is refused, not dropped.
+        $account = $payload['account'] ?? null;
+
+        if ($account !== null && (! is_string($account) || preg_match('/^[A-Za-z0-9_.-]{1,64}$/D', $account) !== 1)) {
+            throw new UserError('Invalid sign-on link.', 403);
+        }
+
         return [
             'user' => $user,
             'password' => isset($payload['password']) && is_string($payload['password']) ? $payload['password'] : null,
             'database' => $database,
             'label' => mb_substr($optional('label') ?? $user, 0, 120),
             'readonly' => ($payload['readonly'] ?? false) === true,
+            'account' => $account,
             // An identifier only: it is put into a path, so nothing that
             // could leave the directory it names is let through.
-            'target' => ($target = $optional('target')) !== null && preg_match('/^[A-Za-z0-9_-]{1,64}$/', $target) === 1 ? $target : null,
+            'target' => ($target = $optional('target')) !== null && preg_match('/^[A-Za-z0-9_-]{1,64}$/D', $target) === 1 ? $target : null,
             'driver' => in_array($optional('driver'), [Client::MYSQL, Client::PGSQL], true) ? $optional('driver') : null,
         ];
     }

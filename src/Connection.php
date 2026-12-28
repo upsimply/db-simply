@@ -83,7 +83,7 @@ final class Connection
 
         $target = $grant['target'] ?? null;
 
-        if (! is_string($target) || preg_match('/^[A-Za-z0-9_-]{1,64}$/', $target) !== 1) {
+        if (! is_string($target) || preg_match('/^[A-Za-z0-9_-]{1,64}$/D', $target) !== 1) {
             throw new UserError('Your session has ended. Open the database again from your control panel.', 401);
         }
 
@@ -262,7 +262,7 @@ final class Connection
 
         $connect = fn (string $name): PgConnection => $this->connectPostgres($grant, $name);
 
-        return new PgsqlClient($connect($database), $database, $connect, max(1, $this->config->int('db.read_timeout')));
+        return new PgsqlClient($connect($database), $database, $connect, max(1, $this->config->int('db.read_timeout')), ($grant['readonly'] ?? false) === true);
     }
 
     /**
@@ -334,7 +334,10 @@ final class Connection
 
         // The same guarantees as on MariaDB and MySQL: a read-only session
         // starts every transaction read-only, and no statement outlives the
-        // read timeout the web server would give up after anyway.
+        // read timeout the web server would give up after anyway. The first
+        // is a default a statement could change, so the client also runs
+        // each of the session's statements in a transaction that cannot be
+        // made to write ({@see PgsqlClient}).
         $settings = [sprintf('SET statement_timeout = %d', max(1, $this->config->int('db.read_timeout')) * 1000)];
 
         if (($grant['readonly'] ?? false) === true) {

@@ -24,16 +24,22 @@ final class Analyzer
     private const array WRITE_KEYWORDS = ['INSERT', 'UPDATE', 'DELETE', 'REPLACE'];
 
     /**
+     * What a common table expression may be instead of a SELECT, on
+     * PostgreSQL: a statement that changes rows and hands them on.
+     */
+    private const array CTE_WRITE_KEYWORDS = [...self::WRITE_KEYWORDS, 'MERGE'];
+
+    /**
      * @return array{keyword: string, readOnly: bool, destructive: ?string}
      */
     public static function analyze(string $sql): array
     {
-        [$words, $executableComment] = self::words($sql);
+        [$words, $executableComment, $everyWord] = self::words($sql);
         $keyword = self::mainKeyword($words);
 
         return [
             'keyword' => $keyword,
-            'readOnly' => ! $executableComment && self::isReadOnly($keyword, $words),
+            'readOnly' => ! $executableComment && self::isReadOnly($keyword, $words) && ! self::writesInWith($everyWord),
             'destructive' => self::destructive($keyword, $words),
         ];
     }
@@ -108,6 +114,19 @@ final class Analyzer
     }
 
     /**
+     * Whether a WITH clause anywhere in the statement may hold one that
+     * changes rows: WITH gone AS (DELETE … RETURNING *) SELECT … reads like
+     * a SELECT and deletes. The words are not placed, only found, so a
+     * WITH query that locks rows FOR UPDATE counts as well.
+     *
+     * @param  list<string>  $everyWord
+     */
+    private static function writesInWith(array $everyWord): bool
+    {
+        return in_array('WITH', $everyWord, true) && array_intersect(self::CTE_WRITE_KEYWORDS, $everyWord) !== [];
+    }
+
+    /**
      * Why a statement destroys data, or null when it does not.
      *
      * @param  list<string>  $words
@@ -146,14 +165,16 @@ final class Analyzer
     }
 
     /**
-     * The upper-cased bare words at the top level of the statement, and
-     * whether it holds an executable comment.
+     * The upper-cased bare words at the top level of the statement, whether
+     * it holds an executable comment, and the bare words at every depth,
+     * those inside parentheses included.
      *
-     * @return array{0: list<string>, 1: bool}
+     * @return array{0: list<string>, 1: bool, 2: list<string>}
      */
     public static function words(string $sql): array
     {
         $words = [];
+        $everyWord = [];
         $depth = 0;
         $executableComment = false;
         $inExecutableComment = false;
@@ -218,11 +239,13 @@ final class Analyzer
             $run = strspn($sql, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$', $i);
 
             if ($run > 0) {
-                if ($depth === 0) {
-                    $word = strtoupper(substr($sql, $i, $run));
+                $word = strtoupper(substr($sql, $i, $run));
 
-                    // Numbers are not words.
-                    if (! ctype_digit($word)) {
+                // Numbers are not words.
+                if (! ctype_digit($word)) {
+                    $everyWord[] = $word;
+
+                    if ($depth === 0) {
                         $words[] = $word;
                     }
                 }
@@ -235,7 +258,7 @@ final class Analyzer
             $i++;
         }
 
-        return [$words, $executableComment];
+        return [$words, $executableComment, $everyWord];
     }
 
     private static function skipQuoted(string $sql, int $i, string $quote): int

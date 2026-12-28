@@ -253,8 +253,8 @@ final class Console
     /**
      * Run the statements on PostgreSQL, one at a time, stopping at the first error.
      *
-     * A read-only session needs nothing more here: its connection starts
-     * every transaction read-only ({@see Connection}).
+     * A read-only session needs nothing more here: its client runs every
+     * statement in a read-only transaction of its own ({@see PgsqlClient}).
      *
      * @param  list<Sql\Statement>  $statements
      * @return array<string, mixed>

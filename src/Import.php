@@ -29,9 +29,13 @@ use mysqli_sql_exception;
  * slice, and each slice ends with a COMMIT, for dumps that switch autocommit
  * off.
  *
- * An import belongs to the session that started it, which has one at a time.
- * Its state lives in a JSON file next to the parts, in a directory the web
- * server never serves.
+ * An import belongs to the account that started it, which has one at a time:
+ * a new sign-on to the account finds it, or starts another in its place.
+ * Signing out leaves it, since somebody else in the account may be the one
+ * running it. Its state lives in a JSON file next to the parts,
+ * in a directory the web server never serves. What every import together
+ * may hold there has a ceiling too, and one nobody has sent to or run for a
+ * while is removed.
  */
 final class Import
 {
@@ -40,15 +44,12 @@ final class Import
     private const int MAX_REPLAY = 100;
 
     /**
-     * How long an import nobody is driving is kept. The file is streamed
-     * from the page, so one whose page is gone cannot be carried on.
-     */
-    private const int STALE_SECONDS = 7200;
-
-    /**
-     * @param  int  $maxBytes  the largest file accepted, 0 for any size
+     * @param  string  $owner  the account the import belongs to
+     * @param  int  $maxBytes  the largest file accepted, and the most SQL taken from one; 0 for any size
      * @param  int  $windowBytes  the most that may wait on disk to be run
      * @param  int  $maxConcurrent  imports the instance holds at once, 0 for any number
+     * @param  int  $maxTotalBytes  the most every import together may have waiting on disk, 0 for no ceiling
+     * @param  int  $staleSeconds  how long an import nobody is driving is kept: the file is streamed from the page, so one whose page is gone cannot be carried on
      */
     public function __construct(
         private readonly string $directory,
@@ -56,10 +57,28 @@ final class Import
         private readonly int $maxBytes,
         private readonly int $windowBytes = 268435456,
         private readonly int $maxConcurrent = 0,
+        private readonly int $maxTotalBytes = 0,
+        private readonly int $staleSeconds = 1800,
     ) {}
 
     /**
-     * Begin an import, in place of any the session still had.
+     * The imports of one account, as the configuration sizes them.
+     */
+    public static function fromConfig(Config $config, string $owner): self
+    {
+        return new self(
+            (string) $config->get('import.dir'),
+            $owner,
+            $config->int('import.max_bytes'),
+            max(1048576, $config->int('import.window_bytes')),
+            $config->int('import.max_concurrent'),
+            $config->int('import.max_total_bytes'),
+            max(60, $config->int('import.stale_seconds')),
+        );
+    }
+
+    /**
+     * Begin an import, in place of any the account still had.
      *
      * @return array<string, mixed>
      */
@@ -83,17 +102,7 @@ final class Import
             throw new UserError('Choose an .sql or .sql.gz file.');
         }
 
-        $others = 0;
-
-        foreach (glob($this->directory.'/*.json') ?: [] as $file) {
-            $existing = json_decode((string) @file_get_contents($file), true);
-
-            if (is_array($existing) && hash_equals((string) ($existing['owner'] ?? ''), $this->owner)) {
-                $this->remove(basename($file, '.json'));
-            } else {
-                $others++;
-            }
-        }
+        $others = $this->discard();
 
         if ($this->maxConcurrent > 0 && $others >= $this->maxConcurrent) {
             throw new UserError('Too many imports are running here right now. Try again in a few minutes.', 429);
@@ -184,6 +193,12 @@ final class Import
                 throw new UserError('This browser cannot unpack a .gz file. Unpack it and upload the .sql file.', 415);
             }
 
+            // The size the page declared at the start is its own word. What
+            // counts is what arrives.
+            if ($this->maxBytes > 0 && $state['received'] + strlen($bytes) > $this->maxBytes) {
+                throw new UserError(sprintf('The file is larger than the %s this server accepts.', self::bytes($this->maxBytes)), 413);
+            }
+
             if ($state['received'] + strlen($bytes) - $state['offset'] > $this->windowBytes) {
                 throw new UserError(sprintf(
                     'A statement in this file is larger than the %s this server can hold at once, or the upload ran ahead of the import.',
@@ -193,17 +208,7 @@ final class Import
 
             if ($bytes !== '') {
                 $number = $state['part'] + 1;
-                $file = $this->path($state['id'], 'part.'.$number);
-
-                // Restricted before anything is written to it, not after.
-                touch($file);
-                chmod($file, 0600);
-
-                if (file_put_contents($file, $bytes) !== strlen($bytes)) {
-                    @unlink($file);
-
-                    throw new UserError('The upload could not be stored. The server may be out of disk space.', 507);
-                }
+                $this->store($this->path($state['id'], 'part.'.$number), $bytes);
 
                 $state['part'] = $number;
                 $state['parts'][] = [$number, $state['received'], strlen($bytes)];
@@ -303,9 +308,72 @@ final class Import
         return self::public($this->load($id));
     }
 
+    /**
+     * Stop an import and delete what is waiting. A request that is running
+     * it is waited for, so that what it saves at its end is removed too.
+     */
     public function cancel(mixed $id): void
     {
-        $this->remove($this->load($id)['id']);
+        $lock = $this->lock($id, wait: true);
+
+        try {
+            $this->remove($this->load($id)['id']);
+        } finally {
+            flock($lock, LOCK_UN);
+            fclose($lock);
+        }
+    }
+
+    /**
+     * Remove the account's imports, and say how many other accounts have.
+     * One that a request is running right now is waited for, like a cancel.
+     */
+    public function discard(): int
+    {
+        $others = 0;
+
+        foreach (glob($this->directory.'/*.json') ?: [] as $file) {
+            $existing = json_decode((string) @file_get_contents($file), true);
+
+            if (! is_array($existing) || ! hash_equals((string) ($existing['owner'] ?? ''), $this->owner)) {
+                $others++;
+
+                continue;
+            }
+
+            try {
+                $this->cancel(basename($file, '.json'));
+            } catch (UserError) {
+                // Finished or cancelled by another request in the meantime.
+            }
+        }
+
+        return $others;
+    }
+
+    /**
+     * Remove imports nobody is driving any more: those whose state has not
+     * been written for the stale time, which every part and every run does,
+     * and files left without a state at all.
+     */
+    public function prune(?int $now = null): void
+    {
+        $now ??= time();
+        $kept = [];
+
+        foreach (glob($this->directory.'/*.json') ?: [] as $file) {
+            if ($now - (int) @filemtime($file) > $this->staleSeconds) {
+                $this->remove(basename($file, '.json'));
+            } else {
+                $kept[basename($file, '.json')] = true;
+            }
+        }
+
+        foreach (glob($this->directory.'/*') ?: [] as $file) {
+            if (! isset($kept[strstr(basename($file), '.', true)]) && $now - (int) @filemtime($file) > $this->staleSeconds) {
+                @unlink($file);
+            }
+        }
     }
 
     /**
@@ -479,6 +547,52 @@ final class Import
     }
 
     /**
+     * Write a part to disk, if every import together still has room for it.
+     *
+     * One part is weighed and written at a time across the instance, so
+     * parts that arrive together cannot each find the same room free.
+     */
+    private function store(string $file, string $bytes): void
+    {
+        $budget = fopen($this->directory.'/.budget', 'c');
+
+        if ($budget === false) {
+            throw new UserError('The upload could not be stored.', 500);
+        }
+
+        try {
+            flock($budget, LOCK_EX);
+
+            if ($this->maxTotalBytes > 0 && $this->held() + strlen($bytes) > $this->maxTotalBytes) {
+                throw new UserError('This server is holding as much of imports as it has room for right now. Try again in a few minutes.', 429, 5);
+            }
+
+            // Restricted before anything is written to it, not after.
+            touch($file);
+            chmod($file, 0600);
+
+            if (file_put_contents($file, $bytes) !== strlen($bytes)) {
+                @unlink($file);
+
+                throw new UserError('The upload could not be stored. The server may be out of disk space.', 507);
+            }
+        } finally {
+            flock($budget, LOCK_UN);
+            fclose($budget);
+        }
+    }
+
+    /**
+     * Bytes every import together has waiting on disk.
+     */
+    private function held(): int
+    {
+        clearstatcache();
+
+        return (int) array_sum(array_map(static fn (string $file): int => (int) @filesize($file), glob($this->directory.'/*.part.*', GLOB_NOSORT) ?: []));
+    }
+
+    /**
      * Take the import's lock, so two requests never work on it at once.
      *
      * @return resource|null  null when it is held and the caller will not wait
@@ -577,18 +691,6 @@ final class Import
     {
         foreach (glob($this->directory.'/'.$id.'.*') ?: [] as $file) {
             @unlink($file);
-        }
-    }
-
-    /**
-     * Remove imports nobody is driving any more.
-     */
-    private function prune(): void
-    {
-        foreach (glob($this->directory.'/*.json') ?: [] as $file) {
-            if (time() - (int) filemtime($file) > self::STALE_SECONDS) {
-                $this->remove(basename($file, '.json'));
-            }
         }
     }
 

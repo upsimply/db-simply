@@ -14,6 +14,10 @@ namespace DbSimply;
  * Only failures are counted, per address, in a file of its own: the times of
  * the recent ones. An IPv6 client is counted by its /64, which is what one
  * customer line is given. Nothing is recorded for a sign-on that works.
+ *
+ * A request another site makes from the user's browser, other than by
+ * sending it here, is refused without being counted: a page full of images
+ * that point at sso.php would otherwise lock its visitors out.
  */
 final class SignOnThrottle
 {
@@ -34,6 +38,18 @@ final class SignOnThrottle
             $config->int('sso.max_attempts'),
             max(1, $config->int('sso.attempt_window')),
         );
+    }
+
+    /**
+     * Whether another site made the request from inside one of its pages (an
+     * image, a frame's script, a fetch) and did not send the browser here.
+     * Browsers say so in Sec-Fetch-Site and Sec-Fetch-Mode; a client that
+     * sends neither is not held to this.
+     */
+    public static function isForeignSubrequest(mixed $site, mixed $mode): bool
+    {
+        return is_string($site) && strtolower(trim($site)) === 'cross-site'
+            && ! (is_string($mode) && strtolower(trim($mode)) === 'navigate');
     }
 
     /**
@@ -110,13 +126,18 @@ final class SignOnThrottle
     }
 
     /**
-     * What an address is counted under: itself, or its /64 for IPv6.
+     * What an address is counted under: itself, or its /64 for IPv6. An IPv4
+     * address written as IPv6 (::ffff:192.0.2.1), as a dual-stack socket
+     * reports it, is that IPv4 address: its first 64 bits are the same for
+     * every one of them.
      */
     public static function key(string $address): string
     {
         $packed = @inet_pton($address);
 
-        if ($packed !== false && strlen($packed) === 16) {
+        if ($packed !== false && strlen($packed) === 16 && str_starts_with($packed, str_repeat("\0", 10)."\xff\xff")) {
+            $address = (string) inet_ntop(substr($packed, 12));
+        } elseif ($packed !== false && strlen($packed) === 16) {
             $address = (string) inet_ntop(substr($packed, 0, 8).str_repeat("\0", 8)).'/64';
         }
 

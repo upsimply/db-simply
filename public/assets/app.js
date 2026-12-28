@@ -5,7 +5,10 @@
  * {"$t" | "$b64": "...", "len": n} for the start of a longer value.
  */
 document.addEventListener('alpine:init', () => {
-    const HISTORY_KEY = 'db-simply:history';
+    // The console's history is the account's: where each account has a path
+    // of its own (/s/<slot>/), each has a history of its own in the tab too.
+    const SLOT = (window.location.pathname.match(/^\/s\/([a-f0-9]{16})\//) || [])[1] || '';
+    const HISTORY_KEY = 'db-simply:history' + (SLOT === '' ? '' : ':' + SLOT);
     const HISTORY_SIZE = 30;
 
     const isObject = (value) => value !== null && typeof value === 'object';
@@ -1082,6 +1085,20 @@ document.addEventListener('alpine:init', () => {
 
                 this.loadTables();
             }, 'sql');
+        },
+
+        /**
+         * Signing out takes the console's history along: its statements may
+         * hold data, and the tab may be someone else's next.
+         */
+        forgetHistory() {
+            this.history = [];
+
+            try {
+                window.sessionStorage.removeItem(HISTORY_KEY);
+            } catch {
+                // Nothing was kept in a blocked store.
+            }
         },
 
         remember(sql) {

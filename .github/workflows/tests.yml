@@ -142,15 +142,19 @@ jobs:
           echo "The database did not come up." >&2
           exit 1
 
-      # A role owning two databases, as an account's main role does on a server.
-      - name: Create the test role and databases
+      # A role owning two databases, as an account's main role does on a
+      # server, and a login of its own that takes that role as it connects,
+      # as a panel may sign a session in.
+      - name: Create the test roles and databases
         env:
           PGPASSWORD: root
         run: |
           psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 \
             -c "CREATE ROLE tester LOGIN PASSWORD 'secret'" \
             -c 'CREATE DATABASE dbsimply_test OWNER tester' \
-            -c 'CREATE DATABASE dbsimply_other OWNER tester'
+            -c 'CREATE DATABASE dbsimply_other OWNER tester' \
+            -c "CREATE ROLE tester_login LOGIN PASSWORD 'secret' IN ROLE tester" \
+            -c "ALTER ROLE tester_login SET role = 'tester'"
 
       - name: Integration tests
         run: php tests/run.php
@@ -159,3 +163,5 @@ jobs:
           DB_SIMPLY_TEST_PGSQL_PORT: 5432
           DB_SIMPLY_TEST_PGSQL_USER: tester
           DB_SIMPLY_TEST_PGSQL_PASSWORD: secret
+          DB_SIMPLY_TEST_PGSQL_LOGIN_USER: tester_login
+          DB_SIMPLY_TEST_PGSQL_LOGIN_PASSWORD: secret

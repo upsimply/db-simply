@@ -115,7 +115,7 @@ $theme = $grant === null ? 'light' : (in_array($_COOKIE['theme'] ?? null, ['ligh
                 </div>
                 <div class="menu-group">
                     <button type="button" x-show="!session.server || session.server.engine !== 'sqlite'" @click="openProcesses()" :disabled="busy" title="Your queries running on the server">Processes</button>
-                    <form method="post" action="logout.php">
+                    <form method="post" action="logout.php" @submit="forgetHistory()">
                         <input type="hidden" name="csrf" :value="csrf">
                         <button type="submit" :disabled="busy">Sign Out</button>
                     </form>

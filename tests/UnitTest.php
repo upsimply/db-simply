@@ -89,7 +89,7 @@ final class UnitTest extends TestCase
         $store = new TokenStore($dir, 60);
 
         self::assertSame(
-            ['user' => 'acct', 'password' => 'secret', 'database' => 'acct_shop', 'label' => 'Acme', 'readonly' => true, 'target' => null, 'driver' => null],
+            ['user' => 'acct', 'password' => 'secret', 'database' => 'acct_shop', 'label' => 'Acme', 'readonly' => true, 'account' => null, 'target' => null, 'driver' => null],
             $store->consume($token),
         );
         self::assertThrows(UserError::class, fn () => $store->consume($token), 'already been used');
@@ -99,7 +99,7 @@ final class UnitTest extends TestCase
     public function testTokenNeedsAUserAndDefaultsTheRest(): void
     {
         self::assertSame(
-            ['user' => 'acct', 'password' => null, 'database' => null, 'label' => 'acct', 'readonly' => false, 'target' => null, 'driver' => null],
+            ['user' => 'acct', 'password' => null, 'database' => null, 'label' => 'acct', 'readonly' => false, 'account' => null, 'target' => null, 'driver' => null],
             TokenStore::validate(['user' => 'acct', 'readonly' => 'yes', 'host' => 'elsewhere']),
         );
         self::assertThrows(UserError::class, fn () => TokenStore::validate(['password' => 'x']));
@@ -377,6 +377,75 @@ final class UnitTest extends TestCase
         self::assertSame($account, (new Session($config))->account([...$grant, 'target' => 'second-sign-on']));
         self::assertTrue($account !== (new Session($config))->account([...$grant, 'label' => 'Other']));
         self::assertSame('0123456789abcdef', (new Session($config, '0123456789abcdef'))->account($grant));
+    }
+
+    public function testATokensAccountNamesTheSlotWhateverUserSignsOn(): void
+    {
+        $dir = self::tempDir();
+        $config = Config::fromArray($dir, ['session' => ['save_path' => $dir, 'secure' => false]]);
+        $first = TokenStore::validate(['user' => 'login_1', 'label' => 'Acme', 'account' => 'h014.main']);
+        $second = TokenStore::validate(['user' => 'login_2', 'label' => 'Acme again', 'account' => 'h014.main']);
+
+        self::assertSame('h014.main', $first['account']);
+        self::assertSame(Session::slotFor($first), Session::slotFor($second));
+        self::assertSame((new Session($config))->account($first), (new Session($config))->account($second));
+        self::assertTrue(Session::slotFor($first) !== Session::slotFor([...$second, 'account' => 'h015.main']));
+
+        // Without one the account is the user and label, as it was.
+        $plain = TokenStore::validate(['user' => 'acct', 'label' => 'Acme']);
+        self::assertSame(substr(hash('sha256', "acct\nAcme"), 0, 16), Session::slotFor($plain));
+        self::assertTrue(Session::slotFor($plain) !== Session::slotFor([...$plain, 'account' => 'acct']));
+
+        // One that is not a name is refused, never dropped.
+        foreach (['', 'two words', '../other', "name\n", str_repeat('a', 65), ['a'], 42] as $account) {
+            self::assertThrows(UserError::class, fn () => TokenStore::validate(['user' => 'acct', 'account' => $account]), 'Invalid sign-on link');
+        }
+
+        // The session keeps it for the requests that follow.
+        $session = new Session($config);
+        $session->signIn($first);
+        self::assertSame('h014.main', $session->grant()['account'] ?? null);
+
+        session_write_close();
+        unset($_COOKIE['DbSimplySessionKey']);
+    }
+
+    public function testARequestMadeFromInsideAnotherSitesPageIsNotASignOn(): void
+    {
+        self::assertTrue(SignOnThrottle::isForeignSubrequest('cross-site', 'no-cors'));
+        self::assertTrue(SignOnThrottle::isForeignSubrequest('Cross-Site', 'cors'));
+        self::assertTrue(SignOnThrottle::isForeignSubrequest('cross-site', null));
+
+        // The panel sending the browser here is how sign-on works.
+        self::assertTrue(! SignOnThrottle::isForeignSubrequest('cross-site', 'navigate'));
+        self::assertTrue(! SignOnThrottle::isForeignSubrequest('same-site', 'no-cors'));
+        self::assertTrue(! SignOnThrottle::isForeignSubrequest('same-origin', 'cors'));
+        self::assertTrue(! SignOnThrottle::isForeignSubrequest('none', 'navigate'));
+        // A client that sends neither header is not a browser on someone's page.
+        self::assertTrue(! SignOnThrottle::isForeignSubrequest(null, null));
+    }
+
+    public function testAnIpv4AddressWrittenAsIpv6IsCountedAsItself(): void
+    {
+        self::assertSame(SignOnThrottle::key('192.0.2.1'), SignOnThrottle::key('::ffff:192.0.2.1'));
+        self::assertSame(SignOnThrottle::key('192.0.2.1'), SignOnThrottle::key('::ffff:c000:201'));
+        self::assertTrue(SignOnThrottle::key('::ffff:192.0.2.1') !== SignOnThrottle::key('::ffff:203.0.113.99'));
+        self::assertTrue(SignOnThrottle::key('::ffff:192.0.2.1') !== SignOnThrottle::key('::1'));
+
+        $throttle = new SignOnThrottle(self::tempDir().'/throttle', 1, 60);
+        $throttle->hit('::ffff:192.0.2.1', 1_800_000_000);
+
+        self::assertTrue($throttle->retryAfter('192.0.2.1', 1_800_000_000) !== null);
+        self::assertSame(null, $throttle->retryAfter('::ffff:203.0.113.99', 1_800_000_000), 'One failing IPv4 address must not hold back every other.');
+    }
+
+    public function testATokenIsToldByItsShapeBeforeItIsLookedFor(): void
+    {
+        self::assertTrue(TokenStore::isWellFormed(bin2hex(random_bytes(32))));
+
+        foreach (['', 'abc', str_repeat('g', 64), '../'.str_repeat('a', 40), str_repeat('a', 129)] as $token) {
+            self::assertTrue(! TokenStore::isWellFormed($token));
+        }
     }
 
     public function testSecureSessionCookiesCannotBeSetFromASiblingSubdomain(): void

@@ -16,6 +16,15 @@ use PgSql\Result;
  * the same credentials by the closure {@see Connection} hands over. Tables
  * are those of the database's current schema (`public`, unless the role's
  * search_path says otherwise), which is where applications keep theirs.
+ *
+ * A read-only session's statements each run in a transaction of their own
+ * that the server holds to reading, whatever the statement sets: see
+ * {@see self::guarded()}.
+ *
+ * The role signed in as may be a login of its own that takes the account's
+ * role as it connects (ALTER ROLE … SET role). The server counts a session
+ * as its login's, so what is done to the client's own sessions is done as
+ * the login: see {@see self::asLogin()}.
  */
 final class PgsqlClient extends Client
 {
@@ -26,6 +35,11 @@ final class PgsqlClient extends Client
      * before the wait for an answer is given up from this side.
      */
     private const int ANSWER_GRACE = 5;
+
+    /**
+     * The statements that open, end or mark a transaction.
+     */
+    private const array TRANSACTION_KEYWORDS = ['BEGIN', 'START', 'COMMIT', 'END', 'ROLLBACK', 'ABORT', 'SAVEPOINT', 'RELEASE', 'PREPARE'];
 
     private ?string $version = null;
 
@@ -42,6 +56,11 @@ final class PgsqlClient extends Client
     private bool $dropped = false;
 
     /**
+     * Whether a read-only session's transaction is open around what runs.
+     */
+    private bool $guarding = false;
+
+    /**
      * Connections that could not be ended on the server, held so that PHP
      * does not close them (and wait on them) before the answer is out.
      *
@@ -52,12 +71,14 @@ final class PgsqlClient extends Client
     /**
      * @param  Closure(string): PgConnection  $connect  opens a connection to the named database
      * @param  int  $readTimeout  seconds a statement may take, which the connection has as its statement_timeout too
+     * @param  bool  $readOnly  whether the session may only read
      */
     public function __construct(
         private PgConnection $connection,
         private string $database,
         private readonly Closure $connect,
         private readonly int $readTimeout = 300,
+        private readonly bool $readOnly = false,
     ) {}
 
     public function driver(): string
@@ -97,13 +118,75 @@ final class PgsqlClient extends Client
      */
     public function run(string $sql): Result
     {
+        if (! $this->readOnly) {
+            return $this->send($sql);
+        }
+
+        // The transaction around a statement is the client's to open and
+        // end, never the statement's.
+        if (in_array(Sql\Analyzer::words($sql)[0][0] ?? '', self::TRANSACTION_KEYWORDS, true)) {
+            throw new UserError('This session is read-only: it cannot open or end a transaction.', 403);
+        }
+
+        return $this->guarded(fn (): Result => $this->send($sql, alone: true));
+    }
+
+    /**
+     * Run the callback's statements inside one read-only transaction, which
+     * is rolled back after them.
+     *
+     * A session setting (default_transaction_read_only) is only a default:
+     * a statement can switch it off, with SET or set_config(), and write in
+     * the next one. A transaction that began read-only cannot be switched
+     * once it has run a query, so one is run before anything else, and no
+     * statement leaves the transaction: each is sent as a single command,
+     * and none that would end it is sent at all.
+     *
+     * @template T
+     *
+     * @param  Closure(): T  $callback
+     * @return T
+     */
+    private function guarded(Closure $callback): mixed
+    {
+        if ($this->guarding) {
+            return $callback();
+        }
+
+        $this->send('BEGIN READ ONLY; SELECT 1');
+        $this->guarding = true;
+
+        try {
+            return $callback();
+        } finally {
+            $this->guarding = false;
+
+            // A connection that was given up on took its transaction along.
+            if (! $this->dropped) {
+                @pg_query($this->connection, 'ROLLBACK');
+            }
+        }
+    }
+
+    /**
+     * Send one statement and wait for its result.
+     *
+     * @param  bool  $alone  send it as a single command, which the server then refuses to take two of
+     */
+    private function send(string $sql, bool $alone = false): Result
+    {
         if (Sql\Analyzer::copiesThroughClient($sql)) {
             throw new UserError(self::COPY_REFUSED);
         }
 
+        // Never on a new connection, which would not be in the transaction.
+        if ($this->guarding && $this->dropped) {
+            throw new UserError('The connection to the database server was lost.', 503);
+        }
+
         $connection = $this->connection();
 
-        if (! pg_send_query($connection, $sql)) {
+        if (! ($alone ? pg_send_query_params($connection, $sql, []) : pg_send_query($connection, $sql))) {
             throw new UserError(pg_last_error($connection) ?: 'The query could not be sent.');
         }
 
@@ -253,6 +336,8 @@ final class PgsqlClient extends Client
     {
         try {
             $other = ($this->connect)($this->database);
+            // A session is its login's to end, not the role the login took.
+            @pg_query($other, 'SET ROLE NONE');
             $ended = @pg_query_params($other, 'SELECT pg_terminate_backend($1)', [pg_get_pid($connection)]);
             $done = $ended !== false && pg_fetch_result($ended, 0, 0) === 't';
             pg_close($other);
@@ -480,6 +565,11 @@ final class PgsqlClient extends Client
      */
     public function withCursor(string $sql, Closure $callback): mixed
     {
+        // A read-only session's cursor lives in its read-only transaction.
+        if ($this->readOnly && ! $this->guarding) {
+            return $this->guarded(fn (): mixed => $this->withCursor($sql, $callback));
+        }
+
         $cursor = 'db_simply_cursor';
         $ownTransaction = pg_transaction_status($this->connection()) === PGSQL_TRANSACTION_IDLE;
 
@@ -505,6 +595,46 @@ final class PgsqlClient extends Client
         }
 
         return $value;
+    }
+
+    /**
+     * Run the callback's statements as the login the session signed in as,
+     * not the role it took, in a transaction that ends with them.
+     *
+     * The server shows a session's query to, and lets it be stopped by, the
+     * login it belongs to and that login's members. A role the login took on
+     * connecting is neither.
+     *
+     * @template T
+     *
+     * @param  Closure(): T  $callback
+     * @return T
+     */
+    public function asLogin(Closure $callback): mixed
+    {
+        if ($this->readOnly) {
+            return $this->guarded(function () use ($callback): mixed {
+                $this->send('SET LOCAL ROLE NONE');
+
+                return $callback();
+            });
+        }
+
+        $ownTransaction = pg_transaction_status($this->connection()) === PGSQL_TRANSACTION_IDLE;
+
+        if ($ownTransaction) {
+            $this->send('BEGIN');
+        }
+
+        try {
+            $this->send('SET LOCAL ROLE NONE');
+
+            return $callback();
+        } finally {
+            if (! $this->dropped) {
+                @pg_query($this->connection, $ownTransaction ? 'COMMIT' : 'RESET ROLE');
+            }
+        }
     }
 
     public function close(): void

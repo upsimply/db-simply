@@ -49,6 +49,8 @@ final class Env
         'DB_SIMPLY_IMPORT_MAX_BYTES' => ['import.max_bytes', 'int'],
         'DB_SIMPLY_IMPORT_WINDOW_BYTES' => ['import.window_bytes', 'int'],
         'DB_SIMPLY_IMPORT_MAX_CONCURRENT' => ['import.max_concurrent', 'int'],
+        'DB_SIMPLY_IMPORT_MAX_TOTAL_BYTES' => ['import.max_total_bytes', 'int'],
+        'DB_SIMPLY_IMPORT_STALE_SECONDS' => ['import.stale_seconds', 'int'],
         'DB_SIMPLY_IMPORT_BUDGET' => ['import.budget', 'int'],
         'DB_SIMPLY_SESSION_PATH' => ['session.save_path', 'string'],
         'DB_SIMPLY_SESSION_NAME' => ['session.name', 'string'],

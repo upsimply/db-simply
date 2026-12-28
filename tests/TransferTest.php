@@ -5,8 +5,11 @@ declare(strict_types=1);
 namespace DbSimply\Tests;
 
 use DbSimply\Client;
+use DbSimply\Config;
+use DbSimply\Env;
 use DbSimply\Export;
 use DbSimply\Import;
+use DbSimply\Session;
 use DbSimply\UserError;
 
 /**
@@ -107,6 +110,125 @@ final class TransferTest extends TestCase
         self::assertSame('running', $mine->status($second['id'])['state']);
 
         self::assertThrows(UserError::class, fn () => (new Import($dir, 'someone else', 0, 1000, 1))->start('three.sql', 10, 'db'), 'Too many imports');
+    }
+
+    public function testTheLargestFileIsHeldAgainstWhatArrives(): void
+    {
+        $import = new Import(self::tempDir(), 'owner', 10, 1000);
+        $state = $import->start('dump.sql', 5, 'db');
+
+        $import->append($state['id'], 0, 'SELECT 1;');
+        $error = self::assertThrows(UserError::class, fn () => $import->append($state['id'], 9, '--'), 'larger');
+
+        self::assertSame(413, $error->status);
+        self::assertSame(9, $import->status($state['id'])['received']);
+    }
+
+    public function testEveryImportTogetherHasACeilingOnDisk(): void
+    {
+        $dir = self::tempDir();
+        $mine = new Import($dir, 'owner', 0, 1000, 0, 20);
+        $theirs = new Import($dir, 'someone else', 0, 1000, 0, 20);
+
+        $first = $mine->start('one.sql', 100, 'db');
+        $mine->append($first['id'], 0, str_repeat('a', 15));
+
+        $second = $theirs->start('two.sql', 100, 'db');
+        $error = self::assertThrows(UserError::class, fn () => $theirs->append($second['id'], 0, str_repeat('b', 6)), 'room');
+
+        self::assertSame(429, $error->status);
+        self::assertTrue($error->retryAfter !== null, 'The page waits and sends the part again.');
+        self::assertSame(0, $theirs->status($second['id'])['received']);
+
+        $theirs->append($second['id'], 0, str_repeat('b', 5));
+        $mine->cancel($first['id']);
+        $theirs->append($second['id'], 5, str_repeat('b', 15));
+
+        self::assertSame(20, $theirs->status($second['id'])['received']);
+    }
+
+    public function testAnImportIsItsAccountsWhoeverSignsInToIt(): void
+    {
+        $dir = self::tempDir();
+        $config = Config::fromArray($dir, ['import' => ['dir' => $dir], 'session' => ['save_path' => $dir]]);
+        $account = static fn (string $user): string => (new Session($config))->account(['user' => $user, 'label' => 'Acme', 'account' => 'h014.main']);
+
+        $state = Import::fromConfig($config, $account('login_1'))->start('one.sql', 10, 'db');
+        Import::fromConfig($config, $account('login_1'))->append($state['id'], 0, 'SELECT 1;');
+        $other = (new Import($dir, 'someone else', 0))->start('two.sql', 10, 'db');
+
+        // The next sign-on, as another user, finds the account's import.
+        $again = Import::fromConfig($config, $account('login_2'));
+        self::assertSame(9, $again->status($state['id'])['received']);
+
+        self::assertSame(1, $again->discard());
+        self::assertSame([], glob($dir.'/'.$state['id'].'.*'));
+        self::assertSame('running', (new Import($dir, 'someone else', 0))->status($other['id'])['state']);
+    }
+
+    public function testCancellingWaitsForTheRequestThatIsRunningTheImport(): void
+    {
+        $dir = self::tempDir();
+        $import = new Import($dir, 'owner', 0);
+        $state = $import->start('dump.sql', 10, 'db');
+        $import->append($state['id'], 0, 'SELECT 1;');
+
+        // Another process holds the import's lock, as a request running it does.
+        $holder = proc_open(
+            [PHP_BINARY, '-r', '$lock = fopen($argv[1], "c"); flock($lock, LOCK_EX); echo "held\n"; usleep(600000); touch($argv[2]);', $dir.'/'.$state['id'].'.lock', $dir.'/'.$state['id'].'.json'],
+            [1 => ['pipe', 'w']],
+            $pipes,
+        );
+        self::assertTrue(is_resource($holder));
+        self::assertSame("held\n", fgets($pipes[1]));
+
+        $started = microtime(true);
+        $import->cancel($state['id']);
+
+        self::assertTrue(microtime(true) - $started > 0.3, 'Cancelling must not go ahead of a request still running the import.');
+        self::assertSame([], glob($dir.'/'.$state['id'].'.*'), 'What the running request saved at its end is removed too.');
+
+        proc_close($holder);
+    }
+
+    public function testImportsNobodyIsDrivingAreRemoved(): void
+    {
+        $dir = self::tempDir();
+        $import = new Import($dir, 'owner', 0, 1000, 0, 0, 600);
+        $now = time();
+
+        $state = $import->start('dump.sql', 10, 'db');
+        $import->append($state['id'], 0, 'SELECT 1;');
+
+        // Files left without a state, by a request that lost a race with a cancel.
+        $orphan = $dir.'/'.str_repeat('0', 32).'.lock';
+        touch($orphan, $now - 601);
+
+        $import->prune($now + 600);
+        self::assertSame('running', $import->status($state['id'])['state']);
+        self::assertTrue(! is_file($orphan));
+
+        // Each part moves the time the import was last heard from.
+        touch($dir.'/'.$state['id'].'.json', $now - 300);
+        $import->append($state['id'], 9, 'SELECT 2;');
+        $import->prune($now + 400);
+        self::assertSame(18, $import->status($state['id'])['received']);
+
+        $import->prune($now + 700);
+        self::assertSame([], glob($dir.'/*'));
+    }
+
+    public function testImportsAreSizedByTheConfiguration(): void
+    {
+        $config = Config::fromArray(self::tempDir(), []);
+
+        self::assertSame(8, $config->int('import.max_concurrent'));
+        self::assertSame(2147483648, $config->int('import.max_total_bytes'));
+        self::assertSame(1800, $config->int('import.stale_seconds'));
+        self::assertSame(
+            ['import' => ['max_total_bytes' => 1024, 'stale_seconds' => 900]],
+            Env::overrides(null, ['DB_SIMPLY_IMPORT_MAX_TOTAL_BYTES' => '1024', 'DB_SIMPLY_IMPORT_STALE_SECONDS' => '900']),
+        );
     }
 
     public function testADumpSurvivesTheRoundTrip(): void

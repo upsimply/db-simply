@@ -45,16 +45,20 @@ return [
     /*
      * Imports run while they upload. Where the part that has arrived and not
      * yet run is kept (writable by the pool and nobody else), the largest
-     * file accepted (0 for any size), the most that may wait on disk per
-     * import, how many imports are held at once (0 for any number), and the
-     * seconds each request spends running statements before it reports
-     * progress.
+     * file accepted (0 for any size; held against the SQL that arrives, not
+     * only the size the browser names), the most that may wait on disk per
+     * import, how many imports are held at once (0 for any number), the most
+     * all of them together may have waiting on disk (0 for no ceiling), the
+     * seconds an import nobody sends to or runs is kept, and the seconds
+     * each request spends running statements before it reports progress.
      */
     'import' => [
         'dir' => __DIR__.'/storage/imports',
         'max_bytes' => 0,
         'window_bytes' => 268435456,
-        'max_concurrent' => 0,
+        'max_concurrent' => 8,
+        'max_total_bytes' => 2147483648,
+        'stale_seconds' => 1800,
         'budget' => 20,
     ],
 

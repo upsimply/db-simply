@@ -269,6 +269,151 @@ final class PostgresTest extends TestCase
         self::assertTrue(str_contains($result['results'][0]['error'] ?? '', 'read-only transaction'), json_encode($result));
     }
 
+    public function testAReadOnlySessionCannotSwitchItselfToWriting(): void
+    {
+        $writer = $this->pgClient(self::ITEMS, "INSERT INTO items (name) VALUES ('kept')", "CREATE FUNCTION sneak() RETURNS void LANGUAGE sql AS \$\$ DELETE FROM items \$\$");
+        $target = $this->pgTarget();
+        $readOnly = (new Connection($this->pgConfig()))->open(['user' => $target['user'], 'password' => $target['password'], 'readonly' => true]);
+        $console = new Console($readOnly, 100, 1024);
+        $unlock = "SELECT set_config('default_transaction_read_only', 'off', false)";
+        $delete = 'WITH a AS (SELECT 1), d AS (DELETE FROM items RETURNING *) SELECT * FROM d';
+
+        try {
+            // The console refuses the pair before it runs either.
+            self::assertThrows(UserError::class, fn () => $console->run($unlock.'; '.$delete, null, true, true), 'read-only');
+
+            // Past the console, the server refuses: the default was switched
+            // off, and the statement after it still cannot write.
+            $readOnly->run($unlock);
+            self::assertThrows(UserError::class, fn () => $readOnly->run($delete), 'read-only transaction');
+            self::assertThrows(UserError::class, fn () => $readOnly->run("SELECT set_config('transaction_read_only', 'off', true)"), 'before any query');
+
+            // A write the console's reading of a statement cannot see.
+            $result = $console->run($unlock.'; SELECT sneak()', null, true, true);
+            self::assertTrue(str_contains($result['results'][1]['error'] ?? '', 'read-only transaction'), json_encode($result));
+
+            // Nor can a statement end the transaction it runs in, alone or
+            // with a second one behind it.
+            foreach (['COMMIT', 'rollback', 'BEGIN READ WRITE', 'END', 'START TRANSACTION', "/* c */ ABORT", 'SAVEPOINT s'] as $sql) {
+                self::assertThrows(UserError::class, fn () => $readOnly->run($sql), 'cannot open or end a transaction');
+            }
+
+            self::assertThrows(UserError::class, fn () => $readOnly->run('SELECT 1; COMMIT'), 'multiple commands');
+            self::assertThrows(UserError::class, fn () => $readOnly->run($unlock.'; COMMIT; DELETE FROM items'), 'multiple commands');
+
+            // Reading still works, through a cursor too, and leaves no
+            // transaction open behind it.
+            self::assertSame([['kept']], $console->run('SELECT name FROM items', null, true, false)['results'][0]['sets'][0]['rows']);
+            self::assertSame('1', $readOnly->value('SELECT count(*) FROM items'));
+            self::assertSame(PGSQL_TRANSACTION_IDLE, pg_transaction_status($readOnly->connection()));
+        } finally {
+            $readOnly->close();
+        }
+
+        self::assertSame('1', $writer->value('SELECT count(*) FROM items'), 'The row must still be there.');
+    }
+
+    public function testALoginThatTakesTheAccountsRoleSeesAndStopsItsOwnSessions(): void
+    {
+        $this->pgClient(self::ITEMS);
+        $target = $this->pgTarget();
+        $login = $this->pgLogin();
+        $connection = new Connection($this->pgConfig());
+        $client = $connection->open($login);
+        $readOnly = $connection->open([...$login, 'readonly' => true]);
+        $other = $connection->open($login);
+        $main = $connection->open(['user' => $target['user'], 'password' => $target['password']]);
+
+        try {
+            self::assertSame($target['user'], $client->value('SELECT current_user'));
+            self::assertSame($login['user'], $client->value('SELECT session_user'));
+
+            $pid = (int) $other->value("SELECT pg_backend_pid() AS marker_of_the_other_session");
+            $mainPid = (int) $main->value('SELECT pg_backend_pid()');
+
+            foreach ([$client, $readOnly] as $viewer) {
+                $processes = array_column((new Processes($viewer, $login['user']))->all(), null, 'id');
+
+                self::assertTrue(isset($processes[$pid]), 'The login\'s other session is listed.');
+                self::assertTrue(str_contains((string) $processes[$pid]['query'], 'marker_of_the_other_session'), 'Its query is shown: '.json_encode($processes[$pid]));
+                self::assertTrue(! isset($processes[$mainPid]), 'A session of the role itself is another login\'s.');
+                self::assertSame($target['user'], $viewer->value('SELECT current_user'), 'The role is taken again afterwards.');
+            }
+
+            self::assertSame([], (new Processes($client, $target['user']))->all());
+
+            (new Processes($client, $login['user']))->kill($pid, true);
+
+            for ($i = 0; $i < 50 && $client->value(sprintf('SELECT count(*) FROM pg_stat_activity WHERE pid = %d', $pid)) !== '0'; $i++) {
+                usleep(100000);
+            }
+
+            self::assertSame('0', $client->value(sprintf('SELECT count(*) FROM pg_stat_activity WHERE pid = %d', $pid)), 'The session was stopped.');
+            self::assertSame($target['user'], $client->value('SELECT current_user'));
+        } finally {
+            $client->close();
+            $readOnly->close();
+            $main->close();
+        }
+    }
+
+    public function testALoginThatTakesTheAccountsRoleEndsItsOwnSilentSession(): void
+    {
+        $target = $this->pgTarget();
+        $login = $this->pgLogin();
+        // Without a statement timeout, so the server stays silent past the
+        // client's own wait.
+        $connect = function (string $database) use ($target, $login): \PgSql\Connection {
+            $connection = pg_connect(sprintf(
+                "host='%s' port='%d' dbname='%s' user='%s' password='%s'",
+                $target['host'], $target['port'], $database, $login['user'], $login['password'],
+            ), PGSQL_CONNECT_FORCE_NEW);
+
+            self::assertTrue($connection !== false, 'The test connection must open.');
+
+            return $connection;
+        };
+        $client = new PgsqlClient($connect($target['database']), $target['database'], $connect, 1);
+        $this->client = $client;
+
+        self::assertSame($target['user'], $client->value('SELECT current_user'));
+        $pid = (int) $client->value('SELECT pg_backend_pid()');
+
+        self::assertThrows(UserError::class, fn () => $client->run('SELECT pg_sleep(60)'), 'did not answer');
+
+        for ($i = 0; $i < 50 && $client->value(sprintf('SELECT count(*) FROM pg_stat_activity WHERE pid = %d', $pid)) !== '0'; $i++) {
+            usleep(100000);
+        }
+
+        self::assertSame('0', $client->value(sprintf('SELECT count(*) FROM pg_stat_activity WHERE pid = %d', $pid)), 'The silent session was ended on the server, not left to sleep.');
+    }
+
+    public function testALoginThatTakesTheAccountsRoleBrowsesTheRolesDatabases(): void
+    {
+        $this->pgClient(self::ITEMS);
+        $target = $this->pgTarget();
+        $client = (new Connection($this->pgConfig()))->open($this->pgLogin());
+        $catalog = $this->catalog($client);
+
+        try {
+            $names = $catalog->databaseNames();
+
+            self::assertTrue(in_array($target['database'], $names, true) && in_array($target['other'], $names, true));
+            self::assertSame(['items'], array_column($catalog->tables($target['database']), 'name'));
+
+            // What it makes is the role's, as what the role made is its own.
+            $client->statement('CREATE TABLE made_by_login (id integer PRIMARY KEY)');
+            self::assertSame($target['user'], $client->value("SELECT tableowner FROM pg_tables WHERE tablename = 'made_by_login'"));
+            $client->statement('DROP TABLE items');
+            self::assertSame(['made_by_login'], array_column($catalog->tables($target['database']), 'name'));
+
+            $client->useDatabase($target['other']);
+            self::assertSame($target['user'], $client->value('SELECT current_user'));
+        } finally {
+            $client->close();
+        }
+    }
+
     public function testSearchCountsMatchesInEveryTable(): void
     {
         $client = $this->pgClient(self::ITEMS, self::ORDERS, "INSERT INTO items (name) VALUES ('Lamp'), ('lampshade'), ('desk')", "INSERT INTO orders (item_id, code) VALUES (1, 'LAMP-1')");

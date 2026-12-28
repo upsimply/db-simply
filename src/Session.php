@@ -52,11 +52,20 @@ final class Session
      * The slot a grant's session lives in: the same account opened again
      * takes the place of its earlier session, another account gets its own.
      *
-     * @param  array{user: string, label: string}  $grant
+     * The account is the one the grant names, where the panel names one: the
+     * user may then differ from one sign-on to the next. Without it the
+     * account is the user and label together.
+     *
+     * @param  array{user: string, label: string, account?: ?string}  $grant
      */
     public static function slotFor(array $grant): string
     {
-        return substr(hash('sha256', $grant['user']."\n".$grant['label']), 0, 16);
+        $account = $grant['account'] ?? null;
+
+        // An account's name holds no line break, so the two never meet.
+        return substr(hash('sha256', is_string($account) && $account !== ''
+            ? "account\0".$account
+            : $grant['user']."\n".$grant['label']), 0, 16);
     }
 
     public function slot(): ?string
@@ -66,12 +75,13 @@ final class Session
 
     /**
      * What a grant's account is counted under, where requests are held to so
-     * many at once ({@see AccountLimit}): the session's slot, which is the
-     * account's own, or the slot it would have where the instance keeps none.
-     * Every session of one account shares it. The target does not serve: it
-     * is made anew for every sign-on.
+     * many at once ({@see AccountLimit}), and what its import belongs to
+     * ({@see Import}): the session's slot, which is the account's own, or
+     * the slot it would have where the instance keeps none. Every session of
+     * one account shares it. The target does not serve: it is made anew for
+     * every sign-on.
      *
-     * @param  array{user: string, label: string}  $grant
+     * @param  array{user: string, label: string, account?: ?string}  $grant
      */
     public function account(array $grant): string
     {
@@ -109,7 +119,7 @@ final class Session
     /**
      * Replace whatever session this browser had with one for the given grant.
      *
-     * @param  array{user: string, password: ?string, database: ?string, label: string, readonly: bool}  $grant
+     * @param  array{user: string, password: ?string, database: ?string, label: string, readonly: bool, account?: ?string}  $grant
      */
     public function signIn(array $grant): void
     {
@@ -141,7 +151,7 @@ final class Session
      * The current grant, with its password decrypted, or null when signed
      * out or timed out.
      *
-     * @return array{user: string, password: ?string, database: ?string, label: string, readonly: bool}|null
+     * @return array{user: string, password: ?string, database: ?string, label: string, readonly: bool, account?: ?string}|null
      */
     public function grant(): ?array
     {

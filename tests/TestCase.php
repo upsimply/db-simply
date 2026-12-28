@@ -159,6 +159,25 @@ abstract class TestCase
     }
 
     /**
+     * The PostgreSQL login that takes the test role as it connects (ALTER
+     * ROLE … SET role), as a panel may sign a session in, or a skip when
+     * the server has none. Only a superuser can make one.
+     *
+     * @return array{user: string, password: string}
+     */
+    protected function pgLogin(): array
+    {
+        $this->pgTarget();
+        $user = getenv('DB_SIMPLY_TEST_PGSQL_LOGIN_USER') ?: null;
+
+        if ($user === null) {
+            throw new Skipped('No PostgreSQL login role configured.');
+        }
+
+        return ['user' => $user, 'password' => getenv('DB_SIMPLY_TEST_PGSQL_LOGIN_PASSWORD') ?: ''];
+    }
+
+    /**
      * A config pointing at the PostgreSQL test server.
      *
      * @param  array<string, mixed>  $overrides

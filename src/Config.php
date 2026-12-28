@@ -112,14 +112,20 @@ final class Config
             ],
             'import' => [
                 'dir' => $root.'/storage/imports',
-                // The largest file accepted; 0 for any size. A file is run
-                // while it uploads and never stored whole.
+                // The largest file accepted, and the most SQL taken from one
+                // (a gzipped file arrives unpacked); 0 for any size. A file
+                // is run while it uploads and never stored whole.
                 'max_bytes' => 0,
                 // The most that may wait on disk to be run, which is also
                 // the largest single statement a file may hold.
                 'window_bytes' => 268435456,
-                // Imports held at once across every session; 0 for any number.
-                'max_concurrent' => 0,
+                // Imports held at once across every account; 0 for any number.
+                'max_concurrent' => 8,
+                // The most every import together may have waiting on disk;
+                // 0 for no ceiling.
+                'max_total_bytes' => 2147483648,
+                // Seconds an import nobody has sent to or run is kept.
+                'stale_seconds' => 1800,
                 'budget' => 20,
             ],
             'session' => [

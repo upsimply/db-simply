@@ -30,7 +30,7 @@ header('Content-Type: application/json; charset=utf-8');
  * through, and the page holds back while much is waiting (see Import).
  *
  * Every POST carries the session's CSRF token in X-CSRF-Token. An import can
- * only be seen or driven by the session that started it.
+ * only be seen or driven by the account that started it.
  *
  * An account runs one chunk or run request at a time (limits.concurrent_imports):
  * another is answered 429 before anything of it is stored or run, and is
@@ -66,14 +66,9 @@ try {
         throw new UserError('Your session token is out of date. Reload the page.', 419);
     }
 
-    // The import is the session's own, and the database user's.
-    $import = new Import(
-        (string) $config->get('import.dir'),
-        hash('sha256', session_id().'|'.$grant['user']),
-        $config->int('import.max_bytes'),
-        max(1048576, $config->int('import.window_bytes')),
-        $config->int('import.max_concurrent'),
-    );
+    // The import is the account's own: a new sign-on finds it again.
+    $import = Import::fromConfig($config, $session->account($grant));
+    $import->prune();
 
     $session->release();
 
