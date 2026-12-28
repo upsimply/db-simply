@@ -10,13 +10,18 @@ use DbSimply\Sql\Statement;
 use mysqli_sql_exception;
 
 /**
- * Runs an SQL file of any size, a slice at a time.
+ * Runs an SQL file of any size while it uploads, holding only a window of it.
  *
- * The browser uploads the file in chunks, so no upload limit caps its size.
- * Then each run request executes statements for a few seconds and records
- * where it stopped -- the byte offset, line and delimiter after the last
- * statement that ran, which is all the {@see Splitter} needs to carry on --
- * so no request comes near a timeout, however large the dump.
+ * The browser sends the file as plain SQL in parts (a gzipped file is
+ * unpacked in the page), and each part is run as it arrives: a request
+ * executes statements for a few seconds and records where it stopped -- the
+ * byte offset, line and delimiter after the last statement that ran, which is
+ * all the {@see Splitter} needs to carry on. Parts that have been run through
+ * are deleted, so what sits on disk is what has been received and not yet
+ * run, never the file: an unfinished statement, or statements the last slice
+ * did not get to. The browser holds back while that backlog is large, and the
+ * window has a ceiling, which is the largest single statement a file may
+ * hold.
  *
  * Every request opens a fresh connection, which would lose what a dump sets
  * up for the session at its start (SET NAMES, FOREIGN_KEY_CHECKS = 0, USE …).
@@ -24,8 +29,9 @@ use mysqli_sql_exception;
  * slice, and each slice ends with a COMMIT, for dumps that switch autocommit
  * off.
  *
- * An import belongs to the session that started it. Its state lives in a
- * JSON file next to the upload, in a directory the web server never serves.
+ * An import belongs to the session that started it, which has one at a time.
+ * Its state lives in a JSON file next to the parts, in a directory the web
+ * server never serves.
  */
 final class Import
 {
@@ -33,16 +39,27 @@ final class Import
 
     private const int MAX_REPLAY = 100;
 
-    private const int STALE_SECONDS = 86400;
+    /**
+     * How long an import nobody is driving is kept. The file is streamed
+     * from the page, so one whose page is gone cannot be carried on.
+     */
+    private const int STALE_SECONDS = 7200;
 
+    /**
+     * @param  int  $maxBytes  the largest file accepted, 0 for any size
+     * @param  int  $windowBytes  the most that may wait on disk to be run
+     * @param  int  $maxConcurrent  imports the instance holds at once, 0 for any number
+     */
     public function __construct(
         private readonly string $directory,
         private readonly string $owner,
         private readonly int $maxBytes,
+        private readonly int $windowBytes = 268435456,
+        private readonly int $maxConcurrent = 0,
     ) {}
 
     /**
-     * Begin an upload.
+     * Begin an import, in place of any the session still had.
      *
      * @return array<string, mixed>
      */
@@ -56,7 +73,7 @@ final class Import
             throw new UserError('The file is empty.');
         }
 
-        if ($size > $this->maxBytes) {
+        if ($this->maxBytes > 0 && $size > $this->maxBytes) {
             throw new UserError(sprintf('The file is larger than the %s this server accepts.', self::bytes($this->maxBytes)));
         }
 
@@ -66,17 +83,39 @@ final class Import
             throw new UserError('Choose an .sql or .sql.gz file.');
         }
 
+        $others = 0;
+
+        foreach (glob($this->directory.'/*.json') ?: [] as $file) {
+            $existing = json_decode((string) @file_get_contents($file), true);
+
+            if (is_array($existing) && hash_equals((string) ($existing['owner'] ?? ''), $this->owner)) {
+                $this->remove(basename($file, '.json'));
+            } else {
+                $others++;
+            }
+        }
+
+        if ($this->maxConcurrent > 0 && $others >= $this->maxConcurrent) {
+            throw new UserError('Too many imports are running here right now. Try again in a few minutes.', 429);
+        }
+
         $id = bin2hex(random_bytes(16));
         $state = [
             'id' => $id,
             'owner' => $this->owner,
             'name' => $name,
             'database' => $database,
+            // The file as chosen, and how much of it the page has read: a
+            // gzipped file is smaller than the SQL that arrives.
             'size' => $size,
+            'sent' => 0,
+            // SQL bytes received, and whether the page has said that is all.
             'received' => 0,
-            'gzip' => str_ends_with(strtolower($name), '.gz'),
-            'state' => 'uploading',
-            'sqlSize' => null,
+            'complete' => false,
+            // The parts still on disk: [number, first byte, length].
+            'parts' => [],
+            'part' => 0,
+            'state' => 'running',
             'offset' => 0,
             'line' => 1,
             'delimiter' => ';',
@@ -87,51 +126,110 @@ final class Import
             'created' => time(),
         ];
 
-        touch($this->path($id, 'upload'));
-        chmod($this->path($id, 'upload'), 0600);
         $this->save($state);
 
         return self::public($state);
     }
 
     /**
-     * Append one uploaded chunk.
+     * Take the next part of the file.
      *
+     * A part is acknowledged by where it starts, so one sent again after a
+     * request that failed on the way back is recognised and not stored twice.
+     *
+     * @param  mixed  $sent  bytes of the chosen file the page has read so far
+     * @param  bool  $last  whether the file ends with this part
      * @return array<string, mixed>
      */
-    public function append(mixed $id, mixed $offset, string $bytes): array
+    public function append(mixed $id, mixed $offset, string $bytes, mixed $sent = null, bool $last = false): array
     {
-        $state = $this->load($id);
+        $lock = $this->lock($id, wait: true);
 
-        if ($state['state'] !== 'uploading') {
-            throw new UserError('This file has been uploaded already.');
+        try {
+            $state = $this->load($id);
+
+            if (! is_numeric($offset)) {
+                throw new UserError('The upload got out of step. Start it again.', 409);
+            }
+
+            // The same part again, after an answer that never arrived: it
+            // is here already, whatever has become of the import since.
+            $repeated = $bytes !== ''
+                ? (int) $offset + strlen($bytes) === $state['received']
+                : $last && $state['complete'] && (int) $offset === $state['received'];
+
+            if ($repeated) {
+                return self::public($state);
+            }
+
+            if ($state['state'] === 'failed') {
+                throw new UserError('The import has stopped at an error. Skip the statement or start again.', 409);
+            }
+
+            if ($state['state'] !== 'running' || $state['complete']) {
+                throw new UserError('This file has been uploaded already.', 409);
+            }
+
+            if ((int) $offset !== $state['received']) {
+                throw new UserError('The upload got out of step. Start it again.', 409);
+            }
+
+            if ($bytes === '' && ! $last) {
+                throw new UserError('The upload sent nothing.', 400);
+            }
+
+            // The page unpacks a gzipped file before it sends it. One that
+            // arrives packed came from a browser that cannot.
+            if ($state['received'] === 0 && str_starts_with($bytes, "\x1f\x8b")) {
+                throw new UserError('This browser cannot unpack a .gz file. Unpack it and upload the .sql file.', 415);
+            }
+
+            if ($state['received'] + strlen($bytes) - $state['offset'] > $this->windowBytes) {
+                throw new UserError(sprintf(
+                    'A statement in this file is larger than the %s this server can hold at once, or the upload ran ahead of the import.',
+                    self::bytes($this->windowBytes),
+                ), 413);
+            }
+
+            if ($bytes !== '') {
+                $number = $state['part'] + 1;
+                $file = $this->path($state['id'], 'part.'.$number);
+
+                // Restricted before anything is written to it, not after.
+                touch($file);
+                chmod($file, 0600);
+
+                if (file_put_contents($file, $bytes) !== strlen($bytes)) {
+                    @unlink($file);
+
+                    throw new UserError('The upload could not be stored. The server may be out of disk space.', 507);
+                }
+
+                $state['part'] = $number;
+                $state['parts'][] = [$number, $state['received'], strlen($bytes)];
+                $state['received'] += strlen($bytes);
+            }
+
+            if (is_numeric($sent)) {
+                $state['sent'] = max($state['sent'], min((int) $sent, $state['size']));
+            }
+
+            if ($last) {
+                $state['complete'] = true;
+                $state['sent'] = $state['size'];
+            }
+
+            $this->save($state);
+
+            return self::public($state);
+        } finally {
+            flock($lock, LOCK_UN);
+            fclose($lock);
         }
-
-        if (! is_numeric($offset) || (int) $offset !== $state['received']) {
-            throw new UserError('The upload got out of step. Start it again.', 409);
-        }
-
-        if ($bytes === '' || $state['received'] + strlen($bytes) > $state['size']) {
-            throw new UserError('The upload is larger than announced.');
-        }
-
-        if (file_put_contents($this->path($state['id'], 'upload'), $bytes, FILE_APPEND | LOCK_EX) !== strlen($bytes)) {
-            throw new UserError('The upload could not be stored. The server may be out of disk space.', 507);
-        }
-
-        $state['received'] += strlen($bytes);
-
-        if ($state['received'] === $state['size']) {
-            $state['state'] = 'ready';
-        }
-
-        $this->save($state);
-
-        return self::public($state);
     }
 
     /**
-     * Execute statements for up to the given number of seconds.
+     * Execute what has been received for up to the given number of seconds.
      *
      * @return array<string, mixed>
      */
@@ -139,27 +237,25 @@ final class Import
     {
         $state = $this->load($id);
 
-        if (! in_array($state['state'], ['ready', 'running'], true)) {
+        if ($state['state'] !== 'running') {
             return self::public($state);
         }
 
-        $lock = fopen($this->path($state['id'], 'lock'), 'c');
+        $lock = $this->lock($id, wait: false);
 
         // Another request is already running this import: report, don't race it.
-        if ($lock === false || ! flock($lock, LOCK_EX | LOCK_NB)) {
+        if ($lock === null) {
             return [...self::public($state), 'busy' => true];
         }
 
         try {
             $state = $this->load($id);
-            $started = microtime(true);
 
-            if ($state['sqlSize'] === null) {
-                $state = $this->prepare($state);
+            if ($state['state'] !== 'running') {
+                return self::public($state);
             }
 
-            $state['state'] = 'running';
-            $state = $this->execute($state, $client, $started + $budget);
+            $state = $this->release($this->execute($state, $client, microtime(true) + $budget));
             $this->save($state);
 
             if ($state['state'] === 'done') {
@@ -180,16 +276,23 @@ final class Import
      */
     public function skip(mixed $id): array
     {
-        $state = $this->load($id);
+        $lock = $this->lock($id, wait: true);
 
-        if ($state['state'] !== 'failed' || ! is_array($state['skip'])) {
-            throw new UserError('There is no failed statement to skip.');
+        try {
+            $state = $this->load($id);
+
+            if ($state['state'] !== 'failed' || ! is_array($state['skip'])) {
+                throw new UserError('There is no failed statement to skip.');
+            }
+
+            $state = $this->release([...$state, ...$state['skip'], 'state' => 'running', 'error' => null, 'skip' => null]);
+            $this->save($state);
+
+            return self::public($state);
+        } finally {
+            flock($lock, LOCK_UN);
+            fclose($lock);
         }
-
-        $state = [...$state, ...$state['skip'], 'state' => 'running', 'error' => null, 'skip' => null];
-        $this->save($state);
-
-        return self::public($state);
     }
 
     /**
@@ -206,85 +309,19 @@ final class Import
     }
 
     /**
-     * Turn the upload into the SQL file statements are read from: renamed
-     * as it is, or decompressed once when it is gzipped.
+     * Run statements from where the import stands to the end of what has
+     * been received, or until the deadline.
      *
-     * @param  array<string, mixed>  $state
-     * @return array<string, mixed>
-     */
-    private function prepare(array $state): array
-    {
-        $upload = $this->path($state['id'], 'upload');
-        $sql = $this->path($state['id'], 'sql');
-        $handle = fopen($upload, 'rb');
-        $magic = $handle === false ? '' : (string) fread($handle, 2);
-
-        if ($handle !== false) {
-            fclose($handle);
-        }
-
-        // Trust the bytes over the name: a .gz that is not gzipped is read as
-        // plain SQL, and a gzipped file named .sql is decompressed.
-        if ($magic !== "\x1f\x8b") {
-            rename($upload, $sql);
-
-            return [...$state, 'sqlSize' => (int) filesize($sql)];
-        }
-
-        $in = gzopen($upload, 'rb');
-        $out = fopen($sql, 'wb');
-
-        if ($in === false || $out === false) {
-            throw new UserError('The file could not be opened.');
-        }
-
-        // Readable by the pool user only, like the upload it comes from.
-        chmod($sql, 0600);
-
-        $written = 0;
-
-        try {
-            while (! gzeof($in)) {
-                $chunk = gzread($in, self::READ_BYTES);
-
-                if ($chunk === false) {
-                    throw new UserError('The file is not a valid gzip archive.');
-                }
-
-                $written += strlen($chunk);
-
-                // A small archive can hold a very large file; a limit on the
-                // upload alone would not stop one from filling the disk.
-                if ($written > $this->maxBytes * 20) {
-                    throw new UserError('The file is too large once decompressed.');
-                }
-
-                if (fwrite($out, $chunk) !== strlen($chunk)) {
-                    throw new UserError('The file could not be decompressed. The server may be out of disk space.', 507);
-                }
-            }
-        } finally {
-            gzclose($in);
-            fclose($out);
-        }
-
-        unlink($upload);
-
-        return [...$state, 'sqlSize' => $written];
-    }
-
-    /**
+     * A statement the received bytes end in the middle of is left for the
+     * slice after the next part, unless the file is complete, when it is the
+     * last one.
+     *
      * @param  array<string, mixed>  $state
      * @return array<string, mixed>
      */
     private function execute(array $state, Client $client, float $deadline): array
     {
         $mysqli = $client->mysqli();
-        $handle = fopen($this->path($state['id'], 'sql'), 'rb');
-
-        if ($handle === false) {
-            throw new UserError('The uploaded file is gone. Start the import again.', 410);
-        }
 
         try {
             $client->useDatabase($state['database']);
@@ -293,49 +330,44 @@ final class Import
                 $this->statement($mysqli, $sql);
             }
 
-            fseek($handle, $state['offset']);
             $splitter = new Splitter($state['delimiter'], $state['offset'], $state['line']);
 
-            while (true) {
-                $chunk = fread($handle, self::READ_BYTES);
-                $end = $chunk === false || $chunk === '' || feof($handle);
-                $statements = $splitter->feed((string) $chunk);
+            $ran = $state['statements'];
 
-                if ($end) {
-                    array_push($statements, ...$splitter->finish());
+            foreach ($this->read($state) as $chunk) {
+                // Out of time with more to read. Only once a statement has
+                // run: a slice always gets somewhere, however little time it
+                // was given and however many blocks a statement spans. And
+                // asked before a block, not after it, so a slice that has
+                // read to the end goes on to finish the file.
+                if ($state['statements'] > $ran && microtime(true) >= $deadline) {
+                    return $state;
                 }
 
-                foreach ($statements as $statement) {
-                    try {
-                        $this->statement($mysqli, $statement->sql);
-                    } catch (mysqli_sql_exception $e) {
-                        return [
-                            ...$state,
-                            'state' => 'failed',
-                            'error' => [
-                                'line' => $statement->line,
-                                'message' => $e->getMessage(),
-                                'sql' => mb_strcut($statement->sql, 0, 500, 'UTF-8').(strlen($statement->sql) > 500 ? '…' : ''),
-                            ],
-                            'skip' => self::position($statement),
-                        ];
-                    }
+                $state = $this->apply($state, $mysqli, $splitter->feed($chunk), $deadline, $stopped);
 
-                    $state = [...$state, ...self::position($statement), 'statements' => $state['statements'] + 1];
-                    $state['replay'] = self::replay($state['replay'], $statement->sql);
-
-                    if (microtime(true) >= $deadline) {
-                        return $state;
-                    }
-                }
-
-                if ($end) {
-                    return [...$state, 'state' => 'done', 'offset' => $state['sqlSize']];
+                // Stopped at an error, or out of time with statements left.
+                // The next slice splits the rest again from the position
+                // recorded here.
+                if ($stopped) {
+                    return $state;
                 }
             }
-        } finally {
-            fclose($handle);
 
+            if (! $state['complete']) {
+                return $state;
+            }
+
+            $state = $this->apply($state, $mysqli, $splitter->finish(), $deadline, $stopped);
+
+            // Only statements left unrun keep a complete file from being
+            // done: the clock running out on the very last one does not.
+            if ($stopped) {
+                return $state;
+            }
+
+            return [...$state, 'state' => 'done', 'offset' => $state['received']];
+        } finally {
             // For dumps that turned autocommit off: what ran in this slice stays.
             try {
                 $mysqli->query('COMMIT');
@@ -343,6 +375,130 @@ final class Import
                 // Nothing to commit on a broken connection; the error is already reported.
             }
         }
+    }
+
+    /**
+     * Run a batch of statements, recording the position after each.
+     *
+     * @param  array<string, mixed>  $state
+     * @param  list<Statement>  $statements
+     * @param  ?bool  $stopped  set when the batch ended early, at an error or out of time, with statements left unrun
+     * @return array<string, mixed>
+     */
+    private function apply(array $state, \mysqli $mysqli, array $statements, float $deadline, ?bool &$stopped): array
+    {
+        $stopped = false;
+
+        foreach ($statements as $index => $statement) {
+            try {
+                $this->statement($mysqli, $statement->sql);
+            } catch (mysqli_sql_exception $e) {
+                $stopped = true;
+
+                return [
+                    ...$state,
+                    'state' => 'failed',
+                    'error' => [
+                        'line' => $statement->line,
+                        'message' => $e->getMessage(),
+                        'sql' => mb_strcut($statement->sql, 0, 500, 'UTF-8').(strlen($statement->sql) > 500 ? '…' : ''),
+                    ],
+                    'skip' => self::position($statement),
+                ];
+            }
+
+            $state = [...$state, ...self::position($statement), 'statements' => $state['statements'] + 1];
+            $state['replay'] = self::replay($state['replay'], $statement->sql);
+
+            if (microtime(true) >= $deadline && $index < count($statements) - 1) {
+                $stopped = true;
+
+                return $state;
+            }
+        }
+
+        return $state;
+    }
+
+    /**
+     * The received bytes from the import's offset on, a block at a time.
+     *
+     * @param  array<string, mixed>  $state
+     * @return \Generator<int, string>
+     */
+    private function read(array $state): \Generator
+    {
+        foreach ($state['parts'] as [$number, $start, $length]) {
+            if ($start + $length <= $state['offset']) {
+                continue;
+            }
+
+            $handle = @fopen($this->path($state['id'], 'part.'.$number), 'rb');
+
+            if ($handle === false) {
+                throw new UserError('The uploaded file is gone. Start the import again.', 410);
+            }
+
+            try {
+                fseek($handle, max(0, $state['offset'] - $start));
+
+                while (! feof($handle)) {
+                    $chunk = fread($handle, self::READ_BYTES);
+
+                    if ($chunk === false || $chunk === '') {
+                        break;
+                    }
+
+                    yield $chunk;
+                }
+            } finally {
+                fclose($handle);
+            }
+        }
+    }
+
+    /**
+     * Delete the parts the import has run all the way through.
+     *
+     * @param  array<string, mixed>  $state
+     * @return array<string, mixed>
+     */
+    private function release(array $state): array
+    {
+        $kept = [];
+
+        foreach ($state['parts'] as [$number, $start, $length]) {
+            if ($start + $length <= $state['offset']) {
+                @unlink($this->path($state['id'], 'part.'.$number));
+            } else {
+                $kept[] = [$number, $start, $length];
+            }
+        }
+
+        return [...$state, 'parts' => $kept];
+    }
+
+    /**
+     * Take the import's lock, so two requests never work on it at once.
+     *
+     * @return resource|null  null when it is held and the caller will not wait
+     */
+    private function lock(mixed $id, bool $wait)
+    {
+        $state = $this->load($id);
+        $lock = fopen($this->path($state['id'], 'lock'), 'c');
+
+        if ($lock === false) {
+            throw new UserError('The import could not be locked.', 500);
+        }
+
+        if (! flock($lock, $wait ? LOCK_EX : LOCK_EX | LOCK_NB)) {
+            fclose($lock);
+
+            return null;
+        }
+
+        return $lock;
     }
 
     private function statement(\mysqli $mysqli, string $sql): void
@@ -419,13 +575,13 @@ final class Import
 
     private function remove(string $id): void
     {
-        foreach (['upload', 'sql', 'json', 'lock'] as $extension) {
-            @unlink($this->path($id, $extension));
+        foreach (glob($this->directory.'/'.$id.'.*') ?: [] as $file) {
+            @unlink($file);
         }
     }
 
     /**
-     * Remove imports nobody came back to finish.
+     * Remove imports nobody is driving any more.
      */
     private function prune(): void
     {
@@ -442,14 +598,18 @@ final class Import
     }
 
     /**
-     * What the browser is told: everything but the owner and the replay list.
+     * What the browser is told: everything but the owner, the replay list
+     * and the parts, plus how much is waiting to be run.
      *
      * @param  array<string, mixed>  $state
      * @return array<string, mixed>
      */
     private static function public(array $state): array
     {
-        return array_diff_key($state, ['owner' => true, 'replay' => true, 'skip' => true]) + ['canSkip' => is_array($state['skip'] ?? null)];
+        return array_diff_key($state, ['owner' => true, 'replay' => true, 'skip' => true, 'parts' => true, 'part' => true]) + [
+            'canSkip' => is_array($state['skip'] ?? null),
+            'backlog' => max(0, $state['received'] - $state['offset']),
+        ];
     }
 
     private static function bytes(int $size): string

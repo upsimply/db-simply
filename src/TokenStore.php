@@ -14,7 +14,9 @@ namespace DbSimply;
  * history or a referrer is worthless by the time anyone else holds it.
  *
  * The server the session connects to is never part of the token: it comes
- * from the configuration alone.
+ * from the configuration alone. Where the configuration keeps a socket per
+ * sign-on (db.target_dir), the token names which one as "target", by an
+ * identifier and never by a path, and says which driver speaks to it.
  *
  * A token can also be bound to the browser that asked for it. Sign-on then
  * starts here: sso.php?start gives the browser a random proof in a cookie
@@ -30,6 +32,8 @@ namespace DbSimply;
  *   label     optional  name shown in the header
  *   readonly  optional  true to allow reading only
  *   binding   optional  the hash sso.php?start sent to the panel
+ *   target    optional  the socket to connect through, where db.target_dir is set
+ *   driver    optional  mysql or pgsql, for that target
  */
 final class TokenStore
 {
@@ -51,7 +55,7 @@ final class TokenStore
      * Spend a token and return the session it grants.
      *
      * @param  ?string  $proof  the sign-on proof this browser holds, if any
-     * @return array{user: string, password: ?string, database: ?string, label: string, readonly: bool}
+     * @return array{user: string, password: ?string, database: ?string, label: string, readonly: bool, target: ?string, driver: ?string}
      */
     public function consume(string $token, ?string $proof = null): array
     {
@@ -111,7 +115,7 @@ final class TokenStore
 
     /**
      * @param  array<mixed>  $payload
-     * @return array{user: string, password: ?string, database: ?string, label: string, readonly: bool}
+     * @return array{user: string, password: ?string, database: ?string, label: string, readonly: bool, target: ?string, driver: ?string}
      */
     public static function validate(array $payload): array
     {
@@ -137,6 +141,10 @@ final class TokenStore
             'database' => $database,
             'label' => mb_substr($optional('label') ?? $user, 0, 120),
             'readonly' => ($payload['readonly'] ?? false) === true,
+            // An identifier only: it is put into a path, so nothing that
+            // could leave the directory it names is let through.
+            'target' => ($target = $optional('target')) !== null && preg_match('/^[A-Za-z0-9_-]{1,64}$/', $target) === 1 ? $target : null,
+            'driver' => in_array($optional('driver'), [Client::MYSQL, Client::PGSQL], true) ? $optional('driver') : null,
         ];
     }
 }

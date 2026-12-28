@@ -7,6 +7,7 @@ namespace DbSimply\Tests;
 use DbSimply\Catalog;
 use DbSimply\Codec;
 use DbSimply\Config;
+use DbSimply\Connection;
 use DbSimply\Env;
 use DbSimply\Formatter;
 use DbSimply\Identifier;
@@ -85,7 +86,7 @@ final class UnitTest extends TestCase
         $store = new TokenStore($dir, 60);
 
         self::assertSame(
-            ['user' => 'acct', 'password' => 'secret', 'database' => 'acct_shop', 'label' => 'Acme', 'readonly' => true],
+            ['user' => 'acct', 'password' => 'secret', 'database' => 'acct_shop', 'label' => 'Acme', 'readonly' => true, 'target' => null, 'driver' => null],
             $store->consume($token),
         );
         self::assertThrows(UserError::class, fn () => $store->consume($token), 'already been used');
@@ -95,7 +96,7 @@ final class UnitTest extends TestCase
     public function testTokenNeedsAUserAndDefaultsTheRest(): void
     {
         self::assertSame(
-            ['user' => 'acct', 'password' => null, 'database' => null, 'label' => 'acct', 'readonly' => false],
+            ['user' => 'acct', 'password' => null, 'database' => null, 'label' => 'acct', 'readonly' => false, 'target' => null, 'driver' => null],
             TokenStore::validate(['user' => 'acct', 'readonly' => 'yes', 'host' => 'elsewhere']),
         );
         self::assertThrows(UserError::class, fn () => TokenStore::validate(['password' => 'x']));
@@ -189,6 +190,100 @@ final class UnitTest extends TestCase
         self::assertSame('', session_get_cookie_params()['domain']);
 
         session_write_close();
+        session_name('DbSimplySession');
+    }
+
+    public function testTokenNamesItsTargetByAnIdentifierNeverAPath(): void
+    {
+        $grant = TokenStore::validate(['user' => 'acct', 'target' => 'a1b2c3', 'driver' => 'pgsql']);
+
+        self::assertSame('a1b2c3', $grant['target']);
+        self::assertSame('pgsql', $grant['driver']);
+
+        foreach (['../other', 'a/b', '', str_repeat('a', 65), ['a']] as $target) {
+            self::assertSame(null, TokenStore::validate(['user' => 'acct', 'target' => $target])['target']);
+        }
+
+        // SQLite opens a file as whoever PHP runs as: never a token's to ask for.
+        self::assertSame(null, TokenStore::validate(['user' => 'acct', 'driver' => 'sqlite'])['driver']);
+    }
+
+    public function testTheTokensDriverCountsOnlyWhereSessionsHaveTargets(): void
+    {
+        $dir = self::tempDir();
+        $single = new Connection(Config::fromArray($dir, []));
+        $many = new Connection(Config::fromArray($dir, ['db' => ['target_dir' => $dir.'/{target}']]));
+
+        self::assertSame('mysql', $single->driver(['driver' => 'pgsql']));
+        self::assertSame('pgsql', $many->driver(['driver' => 'pgsql']));
+        self::assertSame('mysql', $many->driver(['driver' => 'sqlite']));
+        self::assertSame('mysql', $many->driver([]));
+    }
+
+    public function testASessionWhoseTargetIsGoneOrMissingHasEnded(): void
+    {
+        $dir = self::tempDir();
+        $connection = new Connection(Config::fromArray($dir, ['db' => ['target_dir' => $dir.'/{target}']]));
+
+        foreach ([[], ['target' => '../'.basename($dir)], ['target' => 'closed']] as $extra) {
+            foreach (['mysql', 'pgsql'] as $driver) {
+                self::assertThrows(
+                    UserError::class,
+                    fn () => $connection->open(['user' => 'acct', 'password' => 'x', 'driver' => $driver, ...$extra]),
+                    'session has ended',
+                );
+            }
+        }
+    }
+
+    public function testEachAccountKeepsASessionOfItsOwnWhereSlotsAreOn(): void
+    {
+        $dir = self::tempDir();
+        $config = Config::fromArray($dir, ['session' => ['save_path' => $dir, 'secure' => false, 'slots' => true]]);
+        $grant = static fn (string $user): array => ['user' => $user, 'password' => 'pw-'.$user, 'database' => null, 'label' => $user, 'readonly' => false];
+
+        $first = Session::slotFor($grant('one'));
+        $second = Session::slotFor($grant('two'));
+
+        self::assertTrue($first !== $second && preg_match('/^[a-f0-9]{16}$/', $first) === 1);
+        self::assertSame($first, Session::slotFor($grant('one')));
+
+        (new Session($config, $first))->signIn($grant('one'));
+        session_write_close();
+        $_COOKIE['DbSimplySession-'.$first] = session_id();
+
+        // One process stands in for two requests here, and PHP would carry
+        // the first request's session id into the second.
+        session_id(session_create_id());
+
+        (new Session($config, $second))->signIn($grant('two'));
+        session_write_close();
+        $_COOKIE['DbSimplySession-'.$second] = session_id();
+
+        // Signing the second account in left the first one's cookies alone.
+        self::assertTrue(isset($_COOKIE['DbSimplySessionKey-'.$first], $_COOKIE['DbSimplySessionKey-'.$second]));
+
+        foreach ([[$first, 'one'], [$second, 'two']] as [$slot, $user]) {
+            $_SERVER['REQUEST_URI'] = '/s/'.$slot.'/api.php?x=1';
+            $_SESSION = [];
+            session_id($_COOKIE['DbSimplySession-'.$slot]);
+
+            $session = Session::forRequest($config);
+
+            self::assertSame($slot, $session->slot());
+            self::assertSame('pw-'.$user, $session->grant()['password'] ?? null);
+
+            session_write_close();
+        }
+
+        // A request outside any slot belongs to no session.
+        foreach (['/', '/api.php', '/s/nothex/', '/x/s/'.$first.'/'] as $uri) {
+            $_SERVER['REQUEST_URI'] = $uri;
+
+            self::assertSame(null, Session::forRequest($config)->slot());
+        }
+
+        unset($_SERVER['REQUEST_URI'], $_COOKIE['DbSimplySession-'.$first], $_COOKIE['DbSimplySession-'.$second], $_COOKIE['DbSimplySessionKey-'.$first], $_COOKIE['DbSimplySessionKey-'.$second]);
         session_name('DbSimplySession');
     }
 

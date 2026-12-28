@@ -23,7 +23,46 @@ final class Session
      */
     private const int SIGN_ON_SECONDS = 600;
 
-    public function __construct(private readonly Config $config) {}
+    /**
+     * @param  ?string  $slot  which of the browser's sessions this is, where
+     *                         the instance keeps one per account (session.slots)
+     */
+    public function __construct(private readonly Config $config, private readonly ?string $slot = null) {}
+
+    /**
+     * The session the current request belongs to.
+     *
+     * An instance in front of many accounts keeps each under a path of its
+     * own, /s/<slot>/, which the web server strips before the request
+     * reaches PHP. The slot picks the cookies, so two accounts open in two
+     * tabs each keep their session. Without session.slots there is one.
+     */
+    public static function forRequest(Config $config): self
+    {
+        if (! (bool) $config->get('session.slots')) {
+            return new self($config);
+        }
+
+        $matched = preg_match('#^/s/([a-f0-9]{16})/#', (string) ($_SERVER['REQUEST_URI'] ?? ''), $match) === 1;
+
+        return new self($config, $matched ? $match[1] : null);
+    }
+
+    /**
+     * The slot a grant's session lives in: the same account opened again
+     * takes the place of its earlier session, another account gets its own.
+     *
+     * @param  array{user: string, label: string}  $grant
+     */
+    public static function slotFor(array $grant): string
+    {
+        return substr(hash('sha256', $grant['user']."\n".$grant['label']), 0, 16);
+    }
+
+    public function slot(): ?string
+    {
+        return $this->slot;
+    }
 
     public function start(): void
     {
@@ -41,7 +80,7 @@ final class Session
             session_save_path($savePath);
         }
 
-        session_name($this->cookieName());
+        session_name($this->sessionCookieName());
         session_set_cookie_params(['lifetime' => 0, ...$this->cookieOptions()]);
 
         session_start();
@@ -212,7 +251,21 @@ final class Session
 
     private function keyCookieName(): string
     {
-        return $this->cookieName().'Key';
+        return $this->cookieName().'Key'.$this->slotSuffix();
+    }
+
+    private function sessionCookieName(): string
+    {
+        return $this->cookieName().$this->slotSuffix();
+    }
+
+    /**
+     * What tells one slot's cookies from another's. The sign-on proof has
+     * none: it is held before there is a session to have a slot.
+     */
+    private function slotSuffix(): string
+    {
+        return $this->slot !== null ? '-'.$this->slot : '';
     }
 
     private function signOnCookieName(): string

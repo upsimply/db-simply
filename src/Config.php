@@ -83,6 +83,12 @@ final class Config
                 // session opens.
                 'database' => null,
                 'socket' => null,
+                // A directory per sign-on, with {target} filled in from the
+                // token: the session connects to the socket inside it, and
+                // the token also says which driver to use. For one instance
+                // in front of many servers, each reached through a socket
+                // something else opens for the sign-on.
+                'target_dir' => null,
                 'timeout' => 5,
                 'read_timeout' => 300,
                 'ssl' => false,
@@ -101,13 +107,24 @@ final class Config
             ],
             'import' => [
                 'dir' => $root.'/storage/imports',
-                'max_bytes' => 2147483648,
+                // The largest file accepted; 0 for any size. A file is run
+                // while it uploads and never stored whole.
+                'max_bytes' => 0,
+                // The most that may wait on disk to be run, which is also
+                // the largest single statement a file may hold.
+                'window_bytes' => 268435456,
+                // Imports held at once across every session; 0 for any number.
+                'max_concurrent' => 0,
                 'budget' => 20,
             ],
             'session' => [
                 'save_path' => $root.'/storage/sessions',
                 'name' => 'DbSimplySession',
                 'secure' => true,
+                // Keep one session per account under /s/<slot>/, so two
+                // accounts open in two tabs do not replace each other. The
+                // web server has to strip the prefix; see the README.
+                'slots' => false,
                 'idle_timeout' => 1800,
                 'lifetime' => 28800,
             ],

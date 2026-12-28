@@ -52,7 +52,7 @@ final class TransferTest extends TestCase
     public function testImportRefusesWhatItShouldNot(): void
     {
         $dir = self::tempDir();
-        $import = new Import($dir, 'owner', 1000);
+        $import = new Import($dir, 'owner', 1000, 10);
 
         self::assertThrows(UserError::class, fn () => $import->start('dump.sql', 1001, 'db'), 'larger');
         self::assertThrows(UserError::class, fn () => $import->start('dump.exe', 10, 'db'), '.sql');
@@ -61,11 +61,52 @@ final class TransferTest extends TestCase
         $state = $import->start('dump.sql', 4, 'db');
 
         self::assertThrows(UserError::class, fn () => $import->append($state['id'], 2, 'ab'), 'out of step');
-        self::assertThrows(UserError::class, fn () => $import->append($state['id'], 0, 'abcde'), 'larger than announced');
+        self::assertThrows(UserError::class, fn () => $import->append($state['id'], 0, ''), 'nothing');
+        self::assertThrows(UserError::class, fn () => $import->append($state['id'], 0, "\x1f\x8b\x08"), 'cannot unpack');
         self::assertThrows(UserError::class, fn () => $import->append('../../etc/passwd', 0, 'ab'), 'Unknown');
+
+        // More waiting to be run than the window holds.
+        self::assertThrows(UserError::class, fn () => $import->append($state['id'], 0, str_repeat('a', 11)), 'hold at once');
 
         // Another session cannot see or drive it.
         self::assertThrows(UserError::class, fn () => (new Import($dir, 'someone else', 1000))->status($state['id']), 'Unknown');
+    }
+
+    public function testAPartSentTwiceIsStoredOnce(): void
+    {
+        $dir = self::tempDir();
+        $import = new Import($dir, 'owner', 0);
+        $state = $import->start('dump.sql', 100, 'db');
+
+        $state = $import->append($state['id'], 0, 'SELECT 1;', 9);
+        $again = $import->append($state['id'], 0, 'SELECT 1;', 9);
+
+        self::assertSame(9, $again['received']);
+        self::assertSame(9, $again['backlog']);
+        self::assertSame(1, count(glob($dir.'/*.part.*') ?: []));
+
+        $state = $import->append($state['id'], 9, '', null, true);
+
+        self::assertSame(true, $state['complete']);
+        self::assertSame(100, $state['sent']);
+        self::assertThrows(UserError::class, fn () => $import->append($state['id'], 9, 'SELECT 2;'), 'uploaded already');
+    }
+
+    public function testASessionHasOneImportAndTheInstanceHasACeiling(): void
+    {
+        $dir = self::tempDir();
+        $mine = new Import($dir, 'owner', 0, 1000, 1);
+
+        $first = $mine->start('one.sql', 10, 'db');
+        $mine->append($first['id'], 0, 'SELECT 1;');
+        $second = $mine->start('two.sql', 10, 'db');
+
+        // Starting again took the place of the first, parts and all.
+        self::assertThrows(UserError::class, fn () => $mine->status($first['id']), 'Unknown');
+        self::assertSame([], glob($dir.'/'.$first['id'].'.*'));
+        self::assertSame('running', $mine->status($second['id'])['state']);
+
+        self::assertThrows(UserError::class, fn () => (new Import($dir, 'someone else', 0, 1000, 1))->start('three.sql', 10, 'db'), 'Too many imports');
     }
 
     public function testADumpSurvivesTheRoundTrip(): void
@@ -83,7 +124,7 @@ final class TransferTest extends TestCase
         ));
         $client->query('INSERT INTO kinds (id, txt) VALUES '.implode(', ', array_map(static fn (int $i): string => "({$i}, REPEAT('x', 5000))", range(3, 400))));
 
-        $before = self::snapshot($client);
+        $snapshot = self::snapshot($client);
 
         $dump = '';
         (new Export($client, $this->catalog($client), static function (string $bytes) use (&$dump): void {
@@ -93,34 +134,47 @@ final class TransferTest extends TestCase
         self::assertTrue(! str_contains($dump, 'DEFINER='), 'Definers are left out of the dump.');
         self::assertTrue(substr_count($dump, 'INSERT INTO `kinds`') > 1, 'Long tables are split into several INSERTs.');
 
-        // Start from nothing, then import the dump gzipped, a statement at a
-        // time: every slice is a new connection, as in production.
+        // Start from nothing, then import the dump as the page sends it: in
+        // parts, each run a statement at a time before the next arrives, and
+        // every slice on a new connection, as in production.
         $client = $this->client();
         $dir = self::tempDir();
-        $import = new Import($dir, 'owner', 100 * 1024 * 1024);
-        $gzip = (string) gzencode($dump);
-
-        $state = $import->start('backup.sql.gz', strlen($gzip), $db);
-
-        foreach (str_split($gzip, 7000) as $chunk) {
-            $state = $import->append($state['id'], $state['received'], $chunk);
-        }
-
-        self::assertSame('ready', $state['state']);
-
+        $import = new Import($dir, 'owner', 0);
+        $parts = str_split($dump, 7000);
+        $state = $import->start('backup.sql', strlen($dump), $db);
         $runs = 0;
+        $held = 0;
 
-        while ($state['state'] !== 'done' && $runs++ < 10000) {
+        $slice = function () use (&$state, &$runs, $import): void {
             $connection = $this->freshClient();
             $state = $import->run($state['id'], $connection, 0.0);
             $connection->close();
+            $runs++;
 
             self::assertTrue($state['state'] !== 'failed', 'The import failed: '.json_encode($state['error']));
+        };
+
+        foreach ($parts as $index => $part) {
+            $state = $import->append($state['id'], $state['received'], $part, $state['received'] + strlen($part), $index === count($parts) - 1);
+
+            // Run until nothing more can be: what is left is a statement
+            // the next part finishes.
+            do {
+                $before = $state['offset'];
+                $slice();
+            } while ($state['state'] === 'running' && $state['offset'] > $before);
+
+            $held = max($held, array_sum(array_map(filesize(...), glob($dir.'/*.part.*') ?: [])));
+        }
+
+        while ($state['state'] !== 'done' && $runs < 5000) {
+            $slice();
         }
 
         self::assertSame('done', $state['state']);
         self::assertTrue($runs > 10, 'The import ran in many slices.');
-        self::assertSame($before, self::snapshot($client));
+        self::assertTrue($held < strlen($dump) * 0.75, sprintf('Only a window of the file was ever on disk, not the file: %d of %d bytes were.', $held, strlen($dump)));
+        self::assertSame($snapshot, self::snapshot($client));
         self::assertSame([], glob($dir.'/*'), 'A finished import leaves nothing behind.');
     }
 
@@ -131,7 +185,7 @@ final class TransferTest extends TestCase
         $sql = "INSERT INTO t VALUES (1);\nINSERT INTO t VALUES (1);\nINSERT INTO t VALUES (2);\n";
 
         $state = $import->start('dump.sql', strlen($sql), $this->database());
-        $state = $import->append($state['id'], 0, $sql);
+        $state = $import->append($state['id'], 0, $sql, strlen($sql), true);
         $state = $import->run($state['id'], $client, 30.0);
 
         self::assertSame('failed', $state['state']);

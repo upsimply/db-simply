@@ -9,7 +9,7 @@ $config = require dirname(__DIR__).'/bootstrap.php';
 db_simply_headers();
 header('Content-Type: text/html; charset=utf-8');
 
-$session = new Session($config);
+$session = Session::forRequest($config);
 $grant = $session->grant();
 $e = static fn (?string $value): string => htmlspecialchars((string) $value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 $title = (string) $config->get('title');

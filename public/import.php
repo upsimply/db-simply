@@ -16,12 +16,17 @@ header('Content-Type: application/json; charset=utf-8');
 /*
  * The import API, one action per request:
  *
- *   POST ?action=start   {"name", "size", "db"}   begin an upload
- *   POST ?action=chunk&id=…&offset=…              raw bytes: the next chunk
- *   POST ?action=run&id=…                         run statements for a while
+ *   POST ?action=start   {"name", "size", "db"}   begin an import
+ *   POST ?action=chunk&id=…&offset=…&sent=…[&last=1]
+ *                                                 raw SQL: the next part, which
+ *                                                 is stored and then run for a while
+ *   POST ?action=run&id=…                         run what is waiting for a while
  *   POST ?action=skip&id=…                        step past a failed statement
- *   POST ?action=cancel&id=…                      stop and delete the upload
+ *   POST ?action=cancel&id=…                      stop and delete what is waiting
  *   GET  ?action=status&id=…
+ *
+ * The file is never stored whole: a part is deleted once it has been run
+ * through, and the page holds back while much is waiting (see Import).
  *
  * Every POST carries the session's CSRF token in X-CSRF-Token. An import can
  * only be seen or driven by the session that started it.
@@ -33,7 +38,7 @@ $respond = static function (mixed $data, int $status = 200): never {
     exit;
 };
 
-$session = new Session($config);
+$session = Session::forRequest($config);
 $grant = $session->grant();
 $method = (string) ($_SERVER['REQUEST_METHOD'] ?? 'GET');
 $action = (string) ($_GET['action'] ?? '');
@@ -56,15 +61,19 @@ try {
         (string) $config->get('import.dir'),
         hash('sha256', session_id().'|'.$grant['user']),
         $config->int('import.max_bytes'),
+        max(1048576, $config->int('import.window_bytes')),
+        $config->int('import.max_concurrent'),
     );
 
     $session->release();
 
-    if ($config->get('db.driver') === \DbSimply\Client::PGSQL) {
+    $driver = (new Connection($config))->driver($grant);
+
+    if ($driver === \DbSimply\Client::PGSQL) {
         throw new UserError('Importing SQL files is not available on PostgreSQL yet. Use psql or pg_restore.', 400);
     }
 
-    if ($config->get('db.driver') === \DbSimply\Client::SQLITE) {
+    if ($driver === \DbSimply\Client::SQLITE) {
         throw new UserError('Importing SQL files is not available on SQLite.', 400);
     }
 
@@ -90,7 +99,20 @@ try {
             $respond($import->start($body['name'] ?? null, $body['size'] ?? null, $database));
 
         case 'chunk':
-            $respond($import->append($_GET['id'] ?? null, $_GET['offset'] ?? null, (string) file_get_contents('php://input')));
+            // Stored first, then run for a while in the same request: the
+            // part is kept whatever becomes of the connection.
+            $state = $import->append(
+                $_GET['id'] ?? null,
+                $_GET['offset'] ?? null,
+                (string) file_get_contents('php://input'),
+                $_GET['sent'] ?? null,
+                ($_GET['last'] ?? '') === '1',
+            );
+
+            set_time_limit(0);
+            [$client] = $connect();
+
+            $respond($import->run($state['id'], $client, (float) max(1, $config->int('import.budget'))));
 
         case 'run':
             set_time_limit(0);

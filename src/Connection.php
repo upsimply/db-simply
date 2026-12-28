@@ -15,7 +15,9 @@ use PgSql\Connection as PgConnection;
  * Where the connection goes -- the driver, host, port or socket, and TLS --
  * comes from the configuration only. The grant supplies nothing but the
  * credentials (and, on PostgreSQL, the database to start in), and the
- * server's own privileges decide what those can reach. An SQLite file has
+ * server's own privileges decide what those can reach. With db.target_dir
+ * set, the grant also names one socket among those the configured directory
+ * holds, and the driver that speaks to it: still never an address. An SQLite file has
  * neither: the configuration names the file, and who PHP runs as decides.
  */
 final class Connection
@@ -27,11 +29,71 @@ final class Connection
      */
     public function open(array $grant): Client
     {
-        return match ($this->config->get('db.driver')) {
+        return match ($this->driver($grant)) {
             Client::PGSQL => $this->openPostgres($grant),
             Client::SQLITE => $this->openSqlite($grant),
             default => $this->openMysql($grant),
         };
+    }
+
+    /**
+     * Whether every session connects through a socket of its own, named by
+     * its sign-on token (db.target_dir).
+     */
+    public function usesTargets(): bool
+    {
+        $directory = $this->config->get('db.target_dir');
+
+        return is_string($directory) && str_contains($directory, '{target}');
+    }
+
+    /**
+     * The driver a grant's connection uses: the configured one, or where
+     * each session has a target, the one its token named.
+     *
+     * @param  array{driver?: ?string}  $grant
+     */
+    public function driver(array $grant): string
+    {
+        $configured = (string) $this->config->get('db.driver');
+
+        if ($this->usesTargets() && in_array($grant['driver'] ?? null, [Client::MYSQL, Client::PGSQL], true)) {
+            return $grant['driver'];
+        }
+
+        return in_array($configured, [Client::PGSQL, Client::SQLITE], true) ? $configured : Client::MYSQL;
+    }
+
+    /**
+     * The directory a grant's target resolves to, or null where sessions
+     * have no targets.
+     *
+     * The target was checked to be an identifier when the token was read
+     * and is checked again here, since this is where it becomes a path. A
+     * directory that is not there is a target that has been closed: whatever
+     * opened it for the sign-on has ended the session.
+     *
+     * @param  array{target?: ?string}  $grant
+     */
+    private function targetDirectory(array $grant): ?string
+    {
+        if (! $this->usesTargets()) {
+            return null;
+        }
+
+        $target = $grant['target'] ?? null;
+
+        if (! is_string($target) || preg_match('/^[A-Za-z0-9_-]{1,64}$/', $target) !== 1) {
+            throw new UserError('Your session has ended. Open the database again from your control panel.', 401);
+        }
+
+        $directory = str_replace('{target}', $target, (string) $this->config->get('db.target_dir'));
+
+        if (! is_dir($directory)) {
+            throw new UserError('Your session has ended. Open the database again from your control panel.', 401);
+        }
+
+        return $directory;
     }
 
     /**
@@ -109,6 +171,10 @@ final class Connection
      */
     private function openMysql(array $grant): Client
     {
+        if (! extension_loaded('mysqli')) {
+            throw new UserError('The PHP mysqli extension is not installed.', 503);
+        }
+
         mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
 
         $mysqli = mysqli_init();
@@ -137,7 +203,8 @@ final class Connection
             }
         }
 
-        $socket = $this->config->get('db.socket');
+        $directory = $this->targetDirectory($grant);
+        $socket = $directory !== null ? $directory.'/mysql.sock' : $this->config->get('db.socket');
 
         try {
             $mysqli->real_connect(
@@ -203,11 +270,14 @@ final class Connection
      */
     private function connectPostgres(array $grant, string $database): PgConnection
     {
-        $socket = $this->config->get('db.socket');
+        // A target's directory holds the socket under the name libpq looks
+        // for with its default port, whatever port is configured.
+        $directory = $this->targetDirectory($grant);
+        $socket = $directory ?? $this->config->get('db.socket');
         $parameters = [
             // A directory for a Unix socket, as libpq takes it.
             'host' => is_string($socket) && $socket !== '' ? $socket : (string) $this->config->get('db.host'),
-            'port' => (string) $this->port(5432),
+            'port' => (string) ($directory !== null ? 5432 : $this->port(5432)),
             'dbname' => $database,
             'user' => $grant['user'],
             'password' => $grant['password'] ?? '',

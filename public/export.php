@@ -31,7 +31,7 @@ $fail = static function (string $message, int $status) use ($title): never {
     exit;
 };
 
-$session = new Session($config);
+$session = Session::forRequest($config);
 $grant = $session->grant();
 
 if ($grant === null) {

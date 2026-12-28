@@ -15,6 +15,9 @@ return [
         'host' => '127.0.0.1',
         'port' => 3306,
         // 'socket' => '/run/mysqld/mysqld.sock',
+        // One instance for many servers: a directory per sign-on, holding
+        // the socket that session connects through. See the README.
+        // 'target_dir' => '/run/tunnels/db/{target}',
         'timeout' => 5,
         'read_timeout' => 300,
         'ssl' => false,
@@ -40,13 +43,18 @@ return [
     ],
 
     /*
-     * Imports: where uploads are kept while they run (writable by the pool
-     * and nobody else), the largest file accepted, and the seconds each
-     * request spends running statements before it reports progress.
+     * Imports run while they upload. Where the part that has arrived and not
+     * yet run is kept (writable by the pool and nobody else), the largest
+     * file accepted (0 for any size), the most that may wait on disk per
+     * import, how many imports are held at once (0 for any number), and the
+     * seconds each request spends running statements before it reports
+     * progress.
      */
     'import' => [
         'dir' => __DIR__.'/storage/imports',
-        'max_bytes' => 2147483648,
+        'max_bytes' => 0,
+        'window_bytes' => 268435456,
+        'max_concurrent' => 0,
         'budget' => 20,
     ],
 
@@ -54,6 +62,8 @@ return [
         'save_path' => __DIR__.'/storage/sessions',
         'name' => 'DbSimplySession',
         'secure' => true,
+        // One session per account under /s/<slot>/; see the README.
+        'slots' => false,
         'idle_timeout' => 1800,
         'lifetime' => 28800,
     ],

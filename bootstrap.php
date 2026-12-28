@@ -71,7 +71,11 @@ $driverExtension = match ($config->get('db.driver')) {
     default => 'mysqli',
 };
 
-if (! extension_loaded($driverExtension)) {
+// With a socket per sign-on the driver is the session's, and the connection
+// reports a missing extension when one is asked for.
+$perSession = is_string($config->get('db.target_dir')) && $config->get('db.target_dir') !== '';
+
+if (! $perSession && ! extension_loaded($driverExtension)) {
     http_response_code(500);
     exit("DB Simply requires the {$driverExtension} extension for this database.");
 }

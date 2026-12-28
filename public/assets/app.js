@@ -21,7 +21,10 @@ document.addEventListener('alpine:init', () => {
         }
     };
 
+    // An import is sent as plain SQL in parts of this size, and the page holds
+    // back while more than the high-water mark waits on the server to be run.
     const IMPORT_CHUNK = 8 * 1024 * 1024;
+    const IMPORT_HIGH_WATER = 32 * 1024 * 1024;
 
     const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
@@ -165,6 +168,7 @@ document.addEventListener('alpine:init', () => {
         messages: [],
         exportOptions: { tables: [], structure: true, data: true, gzip: false },
         importJob: null,
+        importFeed: null,
         importCancelled: false,
         lastSql: '',
 
@@ -1482,11 +1486,13 @@ document.addEventListener('alpine:init', () => {
             this.modal = 'import';
         },
 
-        async importRequest(action, { id = null, offset = null, json = null, body = null } = {}) {
+        async importRequest(action, { id = null, offset = null, sent = null, last = false, json = null, body = null } = {}) {
             const params = new URLSearchParams({ action });
 
             if (id !== null) params.set('id', id);
             if (offset !== null) params.set('offset', String(offset));
+            if (sent !== null) params.set('sent', String(sent));
+            if (last) params.set('last', '1');
 
             const headers = { Accept: 'application/json', 'X-CSRF-Token': this.csrf };
 
@@ -1520,42 +1526,185 @@ document.addEventListener('alpine:init', () => {
             this.importCancelled = false;
 
             await this.importing(async () => {
-                let job = await this.importRequest('start', { json: { name: file.name, size: file.size, db: this.db } });
-                this.importJob = job;
+                this.importFeed = await this.openImportFeed(file);
+                this.importJob = await this.importRequest('start', { json: { name: file.name, size: file.size, db: this.db } });
 
-                while (job.received < job.size && !this.importCancelled) {
-                    const chunk = file.slice(job.received, job.received + IMPORT_CHUNK);
-                    job = await this.importRequest('chunk', { id: job.id, offset: job.received, body: chunk });
-                    this.importJob = job;
-                }
-
-                await this.runImport(job);
+                await this.pumpImport();
             });
         },
 
         async skipImport() {
             await this.importing(async () => {
-                const job = await this.importRequest('skip', { id: this.importJob.id });
-                this.importJob = job;
-                await this.runImport(job);
+                this.importJob = await this.importRequest('skip', { id: this.importJob.id });
+
+                await this.pumpImport();
             });
         },
 
-        async runImport(job) {
-            while (['ready', 'running'].includes(job.state) && !this.importCancelled) {
-                job = await this.importRequest('run', { id: job.id });
+        /**
+         * Open the chosen file as a stream of plain SQL. A gzipped file is
+         * unpacked here, in the page, so the server is only ever sent SQL
+         * and never has to hold the archive. What tells a gzipped file is
+         * its first two bytes, not its name.
+         */
+        async openImportFeed(file) {
+            const magic = new Uint8Array(await file.slice(0, 2).arrayBuffer());
+            const gzipped = magic[0] === 0x1f && magic[1] === 0x8b;
+
+            if (gzipped && typeof DecompressionStream === 'undefined') {
+                throw new Error('This browser cannot unpack a .gz file. Unpack it and upload the .sql file.');
+            }
+
+            // read: bytes of the file taken so far, for the progress bar.
+            // rest: SQL read past the end of a part. part: the part being
+            // sent, kept until the server has it.
+            const feed = { gzipped, read: 0, ended: false, rest: null, part: null, reader: null };
+
+            let stream = file.stream().pipeThrough(new TransformStream({
+                transform(chunk, controller) {
+                    feed.read += chunk.byteLength;
+                    controller.enqueue(chunk);
+                },
+            }));
+
+            if (gzipped) {
+                stream = stream.pipeThrough(new DecompressionStream('gzip'));
+            }
+
+            feed.reader = stream.getReader();
+
+            return feed;
+        },
+
+        /**
+         * Read the next part of the file: up to IMPORT_CHUNK bytes of SQL,
+         * and empty once the file has ended on a part's boundary.
+         */
+        async nextImportPart(feed) {
+            const pieces = feed.rest ? [feed.rest] : [];
+            let size = feed.rest ? feed.rest.byteLength : 0;
+
+            feed.rest = null;
+
+            while (size < IMPORT_CHUNK && !feed.ended) {
+                let result;
+
+                try {
+                    result = await feed.reader.read();
+                } catch (error) {
+                    throw new Error(feed.gzipped ? 'The file is not a valid gzip archive.' : `The file could not be read: ${error.message}`);
+                }
+
+                if (result.done) {
+                    feed.ended = true;
+                } else {
+                    pieces.push(result.value);
+                    size += result.value.byteLength;
+                }
+            }
+
+            const blob = new Blob(pieces);
+
+            if (blob.size <= IMPORT_CHUNK) {
+                return blob;
+            }
+
+            feed.rest = new Uint8Array(await blob.slice(IMPORT_CHUNK).arrayBuffer());
+
+            return blob.slice(0, IMPORT_CHUNK);
+        },
+
+        /**
+         * Send the part the feed holds. The server stores it and runs what
+         * it can before it answers.
+         *
+         * A request that fails without an answer may still have got there,
+         * so the import is asked where it stands before the part is sent
+         * again: one the server has is not stored twice, and an answer that
+         * was lost (a statement that failed, say) is not lost with it.
+         */
+        async sendImportPart(job, feed) {
+            const last = feed.ended && feed.rest === null;
+
+            for (let attempt = 0; ; attempt++) {
+                try {
+                    return await this.importRequest('chunk', { id: job.id, offset: job.received, sent: feed.read, last, body: feed.part });
+                } catch (error) {
+                    let status = null;
+
+                    try {
+                        status = await this.importRequest('status', { id: job.id });
+                    } catch {
+                        // Not reachable either: counted as one more attempt.
+                    }
+
+                    if (status !== null && status.received === job.received + feed.part.size && (!last || status.complete)) {
+                        return status;
+                    }
+
+                    if ((status !== null && status.state !== 'running') || attempt >= 3 || this.importCancelled) {
+                        throw error;
+                    }
+
+                    await sleep(2000 * (attempt + 1));
+                }
+            }
+        },
+
+        /**
+         * Feed the import and run it until it is done, fails or is stopped.
+         *
+         * Parts are sent while little is waiting on the server. Once much
+         * is, the page only asks the server to run, until the backlog is
+         * down again. A run that got nowhere with the file still open means
+         * a statement larger than the high-water mark, which needs the next
+         * part to be finished: that part is sent, and the server refuses
+         * one that would outgrow what it may hold.
+         */
+        async pumpImport() {
+            const feed = this.importFeed;
+            let job = this.importJob;
+            let stalled = false;
+
+            while (job.state === 'running' && !this.importCancelled) {
+                if (!job.complete && (job.backlog <= IMPORT_HIGH_WATER || stalled)) {
+                    feed.part = feed.part || await this.nextImportPart(feed);
+                    job = await this.sendImportPart(job, feed);
+                    feed.part = null;
+                    stalled = false;
+                } else {
+                    const offset = job.offset;
+
+                    job = await this.importRequest('run', { id: job.id });
+
+                    if (job.busy) {
+                        await sleep(1000);
+                    } else {
+                        stalled = job.offset === offset && !job.complete;
+                    }
+                }
 
                 if (!this.importCancelled) {
                     this.importJob = job;
                 }
-
-                if (job.busy) {
-                    await sleep(1000);
-                }
             }
 
             if (job.state === 'done' && !this.importCancelled) {
+                this.closeImportFeed();
                 this.notify(`Import finished: ${job.statements.toLocaleString()} statements.`);
+            }
+        },
+
+        /**
+         * Let go of the file once nothing more will be read from it.
+         */
+        closeImportFeed() {
+            const feed = this.importFeed;
+
+            this.importFeed = null;
+
+            if (feed && feed.reader) {
+                feed.reader.cancel().catch(() => {});
             }
         },
 
@@ -1579,6 +1728,7 @@ document.addEventListener('alpine:init', () => {
             this.importCancelled = true;
             const job = this.importJob;
             this.importJob = { ...job, state: 'cancelled' };
+            this.closeImportFeed();
 
             if (job && job.id) {
                 try {
@@ -1597,6 +1747,7 @@ document.addEventListener('alpine:init', () => {
             const job = this.importJob;
             this.importJob = null;
             this.modal = null;
+            this.closeImportFeed();
 
             if (job && job.id && job.state === 'failed') {
                 this.importCancelled = true;
@@ -1609,14 +1760,19 @@ document.addEventListener('alpine:init', () => {
             }
         },
 
+        /**
+         * How far the import is: the share of the file that has been read,
+         * scaled by how much of what was sent has been run. The size of the
+         * SQL inside a gzipped file is not known until it has all been read.
+         */
         importPercent() {
             const job = this.importJob;
 
             if (!job) return 0;
             if (job.state === 'done') return 100;
-            if (job.state === 'uploading') return job.size ? Math.floor((job.received / job.size) * 100) : 0;
+            if (!job.size || !job.received) return 0;
 
-            return job.sqlSize ? Math.floor((job.offset / job.sqlSize) * 100) : 0;
+            return Math.min(99, Math.floor((job.sent / job.size) * (job.offset / job.received) * 100));
         },
 
         importStatus() {
@@ -1624,9 +1780,9 @@ document.addEventListener('alpine:init', () => {
             const statements = `${(job.statements || 0).toLocaleString()} statement${job.statements === 1 ? '' : 's'}`;
 
             return {
-                uploading: `Uploading… ${this.bytes(job.received)} of ${this.bytes(job.size)}`,
-                ready: 'Preparing…',
-                running: `Running… ${statements} so far` + (job.sqlSize ? `, ${this.bytes(job.offset)} of ${this.bytes(job.sqlSize)}` : ''),
+                running: job.complete
+                    ? `Running… ${statements} so far, ${this.bytes(job.backlog || 0)} to go`
+                    : `Uploading and running… ${statements} so far, ${this.bytes(job.sent || 0)} of ${this.bytes(job.size)} sent`,
                 done: `Finished: ${statements} ran.`,
                 failed: `Stopped at an error after ${statements}. Those statements stay applied.`,
                 cancelled: `Stopped after ${statements}. Those statements stay applied.`,
@@ -2270,7 +2426,7 @@ document.addEventListener('alpine:init', () => {
         modalLocked() {
             return this.action === 'danger'
                 || this.action === 'schema'
-                || (this.modal === 'import' && this.importJob !== null && ['uploading', 'ready', 'running'].includes(this.importJob.state));
+                || (this.modal === 'import' && this.importJob !== null && this.importJob.state === 'running');
         },
 
         async copy(text) {

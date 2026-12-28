@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use DbSimply\Connection;
 use DbSimply\Session;
 use DbSimply\TokenStore;
 use DbSimply\UserError;
@@ -53,6 +54,16 @@ try {
     $tokens->prune();
 }
 
-$session->signIn($grant);
+// An instance that reaches each account through a socket of its own cannot
+// use a token that names none.
+if ((new Connection($config))->usesTargets() && $grant['target'] === null) {
+    $fail('Invalid sign-on link.', 403);
+}
 
-header('Location: ./'.($grant['database'] !== null ? '?'.http_build_query(['db' => $grant['database']]) : ''));
+// With a session per account, the session starts under the account's own
+// path, and whatever another tab has open stays as it is.
+$slot = (bool) $config->get('session.slots') ? Session::slotFor($grant) : null;
+
+(new Session($config, $slot))->signIn($grant);
+
+header('Location: ./'.($slot !== null ? 's/'.$slot.'/' : '').($grant['database'] !== null ? '?'.http_build_query(['db' => $grant['database']]) : ''));

@@ -25,7 +25,7 @@ if ($method === 'POST') {
     }
 }
 
-$api = new Api($config, new Session($config), new Connection($config));
+$api = new Api($config, Session::forRequest($config), new Connection($config));
 
 try {
     $data = $api->handle($method, (string) ($_GET['action'] ?? ''), $_GET, $body, $_SERVER['HTTP_X_CSRF_TOKEN'] ?? null);

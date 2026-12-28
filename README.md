@@ -14,7 +14,7 @@ A small, self-hosted web UI for MariaDB, MySQL, PostgreSQL and SQLite, built to 
 - Table operations: rename, empty, truncate, drop, optimize, analyze, check and repair, one table or several at once
 - SQL console with syntax highlighting: runs several statements in order, stops at the first error, cuts long results off, and asks before anything that throws data away (`DROP`, `TRUNCATE`, `DELETE` or `UPDATE` without `WHERE`)
 - Export a database or some of its tables as an SQL dump (optionally gzipped), a table's rows or a query's result as CSV. A whole database takes its procedures, functions and events along. Exports stream, so their size is not limited by memory
-- Import `.sql` and `.sql.gz` files of any size: uploaded in chunks, run in slices of a few seconds each, and resumable past a failed statement
+- Import `.sql` and `.sql.gz` files of any size: run while they upload, a few seconds of statements per request, with only a window of the file ever on the server, and resumable past a failed statement. A gzipped file is unpacked in the browser
 - Read-only sessions, for support access
 - The URL records the database, table, tab, page, sort and filters, so a reload lands on the same view, the browser's Back and Forward buttons step between the tables and tabs that were open, and every tab can work in a database of its own
 - No build step, no runtime dependencies: plain PHP 8.3+, mysqli, pgsql or pdo_sqlite, and a vendored copy of Alpine.js
@@ -99,7 +99,11 @@ The settings that matter:
 | `DB_SIMPLY_SSO_REQUIRE_BINDING` | `true` refuses tokens that are not bound to a browser. Default `false`. |
 | `DB_SIMPLY_PANEL_URL` | Linked from the signed-out page. |
 | `DB_SIMPLY_SESSION_SECURE` | Keep `true` in production; `false` only for local HTTP. |
-| `DB_SIMPLY_IMPORT_MAX_BYTES` | The largest file an import accepts. Default 2 GB. A gzipped file may decompress to 20 times this. |
+| `DB_SIMPLY_DB_TARGET_DIR` | For one instance in front of many servers: a directory per sign-on, with `{target}` in it, holding the socket that session connects through. See "One instance for many servers". |
+| `DB_SIMPLY_SESSION_SLOTS` | `true` keeps one session per account under `/s/<slot>/`, so two accounts open in two tabs do not replace each other. Needs a rewrite in the web server. Default `false`. |
+| `DB_SIMPLY_IMPORT_MAX_BYTES` | The largest file an import accepts. Default 0, any size: a file is run while it uploads and never stored whole. |
+| `DB_SIMPLY_IMPORT_WINDOW_BYTES` | The most of an import that may wait on disk to be run, which is also the largest single statement a file may hold. Default 256 MB. |
+| `DB_SIMPLY_IMPORT_MAX_CONCURRENT` | Imports held at once across every session. Default 0, any number. A session has one at a time either way. |
 | `DB_SIMPLY_IMPORT_BUDGET` | Seconds each import request runs statements before it reports progress. Default 20; keep it well under the web server's timeout. |
 | `DB_SIMPLY_CSV_ESCAPE_FORMULAS` | `true` prefixes a quote to CSV values a spreadsheet would run as a formula (`=`, `+`, `-`, `@`), for exports opened in Excel or Sheets. Numbers are left alone. Default `false`, so a CSV holds exactly what the database does. |
 
@@ -134,6 +138,7 @@ There is no login form. Your control panel authorises the user, writes a token f
       | `label` | Optional: shown in the header. |
       | `readonly` | Optional: `true` allows reading only. |
       | `binding` | The `binding` parameter, exactly as received. The token is then spent only by the browser holding the proof. |
+      | `target`, `driver` | Only with `DB_SIMPLY_DB_TARGET_DIR`: which socket the session connects through, and `mysql` or `pgsql`. See below. |
 
 4. The panel redirects the browser to `https://db.example.com/sso.php?token=<token>`. Never show the link or let it be copied.
 
@@ -142,6 +147,16 @@ The token is spent on first use, whoever opens it, and expires after `DB_SIMPLY_
 Without the binding, anyone given a link can open it, and whoever issued it can sign someone else into their own account. A token without `binding` is still accepted, so a panel can move to bound tokens at its own pace; once it binds every token, set `DB_SIMPLY_SSO_REQUIRE_BINDING=true` to refuse any that are not.
 
 [`examples/issue-token.php`](examples/issue-token.php) shows the panel side. If it is reached without a `binding`, it sends the browser to `sso.php?start` first, so the panel's existing button can keep pointing at it.
+
+## One instance for many servers
+
+By default one install serves one database server, the one in its configuration. A single install can instead sit in front of many, without being able to reach any of them over the network: something else (an SSH tunnel manager, say) opens a Unix socket per sign-on, and the token says which one.
+
+- Set `DB_SIMPLY_DB_TARGET_DIR` to a directory with `{target}` in it, such as `/run/tunnels/db/{target}`. A session whose token says `"target": "9f2c…"` connects to `/run/tunnels/db/9f2c…/mysql.sock`, or with `"driver": "pgsql"` to the PostgreSQL socket in that directory (`.s.PGSQL.5432`). A target is an identifier (`A-Z a-z 0-9 _ -`), never a path, and a token without one is refused. Once the directory is gone the session has ended.
+- With the driver coming from the token, list both families' system databases in `DB_SIMPLY_HIDDEN_DATABASES` (`information_schema,performance_schema,mysql,sys,postgres`), and install both `mysqli` and `pgsql`.
+- Set `DB_SIMPLY_SESSION_SLOTS=true`, so a person with two accounts open has a session for each. Sessions then live under `/s/<slot>/`, and the web server strips that prefix before PHP sees the path (`rewrite ^/s/[0-9a-f]{16}/(.*)$ /$1 last;` in nginx, see [`examples/nginx.conf`](examples/nginx.conf)). The same account opened again takes the place of its earlier session.
+- Set `DB_SIMPLY_SSO_REQUIRE_BINDING=true`: with one hostname for every account, a sign-on link that worked in any browser would be worth stealing.
+- Run the PHP-FPM pool with no network access at all (systemd's `RestrictAddressFamilies=AF_UNIX` and `IPAddressDeny=any`). The sockets are then the only thing it can reach, and each still asks for its account's password.
 
 ## Security notes
 
@@ -155,7 +170,7 @@ Without the binding, anyone given a link can open it, and whoever issued it can 
 - Nothing read from the database is ever passed to `unserialize()`. Serialized values are shown, and rewritten by find and replace, by reading the format itself, so nothing in them is instantiated.
 - A CSV export holds values exactly as stored, so a value such as `=HYPERLINK(…)` is a live formula when the file is opened in a spreadsheet. Set `DB_SIMPLY_CSV_ESCAPE_FORMULAS=true` if exports are opened that way.
 - Find and replace changes rows only through their row key, a table without one is left alone, and the key columns themselves are never rewritten.
-- Imports are kept in `storage/imports` while they run, readable by the pool user only, and belong to the session that started them. Finished and cancelled imports are deleted at once, abandoned ones after a day.
+- An import is run while it uploads. What has arrived and not yet run is kept in `storage/imports`, readable by the pool user only, and deleted as soon as it has run; it belongs to the session that started it, which has one import at a time. Finished and cancelled imports leave nothing behind, abandoned ones are removed after two hours. What waits on disk is capped by `DB_SIMPLY_IMPORT_WINDOW_BYTES` per import, so the directory needs that much room for each import running at once.
 - Dumps leave `DEFINER` clauses out, so views and triggers import as the importing user. On MySQL with binary logging, creating a trigger needs `SUPER` unless the server sets `log_bin_trust_function_creators = 1`.
 - Tokens are single-use and short-lived, and bound to the browser that asked for them. Pages are sent with `Referrer-Policy: no-referrer`, so the token URL doesn't leak to other sites.
 - Over HTTPS the session cookies carry the `__Host-` prefix and no domain, so a site on a sibling subdomain (another account's, on a shared server) cannot plant a session in the user's browser.
