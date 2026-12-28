@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use DbSimply\Connection;
 use DbSimply\Session;
+use DbSimply\SignOnThrottle;
 use DbSimply\TokenStore;
 use DbSimply\UserError;
 
@@ -39,6 +40,17 @@ if (isset($_GET['start'])) {
 
 $tokens = new TokenStore((string) $config->get('sso.token_dir'), $config->int('sso.token_ttl'), (bool) $config->get('sso.require_binding'));
 
+// An address that keeps presenting tokens that do not work is turned away
+// before the token directory is read for it.
+$throttle = SignOnThrottle::fromConfig($config);
+$address = (string) ($_SERVER['REMOTE_ADDR'] ?? '');
+$wait = $throttle->retryAfter($address);
+
+if ($wait !== null && $session->grant() === null) {
+    header('Retry-After: '.$wait);
+    $fail('Too many sign-on attempts. Wait a few minutes, then open it again from your control panel.', 429);
+}
+
 try {
     $grant = $tokens->consume((string) ($_GET['token'] ?? ''), $session->signOnProof());
 } catch (UserError $e) {
@@ -49,9 +61,12 @@ try {
         exit;
     }
 
+    $throttle->hit($address);
+
     $fail($e->getMessage(), $e->status);
 } finally {
     $tokens->prune();
+    $throttle->prune();
 }
 
 // An instance that reaches each account through a socket of its own cannot

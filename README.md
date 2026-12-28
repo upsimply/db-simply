@@ -97,6 +97,7 @@ The settings that matter:
 | `DB_SIMPLY_TOKEN_TTL` | Seconds a token stays valid. Default 60. |
 | `DB_SIMPLY_SSO_ISSUE_URL` | The panel page `sso.php?start` sends the browser to, for a token bound to it. See below. |
 | `DB_SIMPLY_SSO_REQUIRE_BINDING` | `true` refuses tokens that are not bound to a browser. Default `false`. |
+| `DB_SIMPLY_SSO_MAX_ATTEMPTS`, `DB_SIMPLY_SSO_ATTEMPT_WINDOW` | Sign-on attempts that may fail from one address within the window before it is answered 429. Default 20 in 300 seconds; 0 switches the limit off. |
 | `DB_SIMPLY_PANEL_URL` | Linked from the signed-out page. |
 | `DB_SIMPLY_SESSION_SECURE` | Keep `true` in production; `false` only for local HTTP. |
 | `DB_SIMPLY_DB_TARGET_DIR` | For one instance in front of many servers: a directory per sign-on, with `{target}` in it, holding the socket that session connects through. See "One instance for many servers". |
@@ -172,6 +173,7 @@ By default one install serves one database server, the one in its configuration.
 - Find and replace changes rows only through their row key, a table without one is left alone, and the key columns themselves are never rewritten.
 - An import is run while it uploads. What has arrived and not yet run is kept in `storage/imports`, readable by the pool user only, and deleted as soon as it has run; it belongs to the session that started it, which has one import at a time. Finished and cancelled imports leave nothing behind, abandoned ones are removed after two hours. What waits on disk is capped by `DB_SIMPLY_IMPORT_WINDOW_BYTES` per import, so the directory needs that much room for each import running at once.
 - Dumps leave `DEFINER` clauses out, so views and triggers import as the importing user. On MySQL with binary logging, creating a trigger needs `SUPER` unless the server sets `log_bin_trust_function_creators = 1`.
+- There is no password form and no other way in than a token the panel wrote: set `DB_SIMPLY_SSO_REQUIRE_BINDING=true` and every sign-on also has to come from the browser the panel issued it to. An address whose sign-on attempts keep failing is turned away for a few minutes (`DB_SIMPLY_SSO_MAX_ATTEMPTS`); the address is the one the web server reports, so behind a proxy of your own pass the client's on.
 - Tokens are single-use and short-lived, and bound to the browser that asked for them. Pages are sent with `Referrer-Policy: no-referrer`, so the token URL doesn't leak to other sites.
 - Over HTTPS the session cookies carry the `__Host-` prefix and no domain, so a site on a sibling subdomain (another account's, on a shared server) cannot plant a session in the user's browser.
 - Every change needs the session's CSRF token. Sessions end after `DB_SIMPLY_SESSION_IDLE_TIMEOUT` seconds of inactivity, or after `DB_SIMPLY_SESSION_LIFETIME` seconds regardless.

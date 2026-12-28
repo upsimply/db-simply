@@ -104,6 +104,11 @@ final class Config
                 'issue_url' => null,
                 // Refuse tokens that are not bound to a browser.
                 'require_binding' => false,
+                // Sign-on attempts that may fail from one address within the
+                // window (seconds) before it is turned away; 0 for no limit.
+                'max_attempts' => 20,
+                'attempt_window' => 300,
+                'throttle_dir' => $root.'/storage/throttle',
             ],
             'import' => [
                 'dir' => $root.'/storage/imports',

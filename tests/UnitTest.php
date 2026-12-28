@@ -13,6 +13,7 @@ use DbSimply\Formatter;
 use DbSimply\Identifier;
 use DbSimply\Serialized;
 use DbSimply\Session;
+use DbSimply\SignOnThrottle;
 use DbSimply\TokenStore;
 use DbSimply\UserError;
 use RuntimeException;
@@ -147,6 +148,53 @@ final class UnitTest extends TestCase
         $_COOKIE['DbSimplySessionSignOn'] = 'not a proof';
         self::assertSame(null, $session->signOnProof());
         unset($_COOKIE['DbSimplySessionSignOn']);
+    }
+
+    public function testAnAddressWhoseSignOnsKeepFailingIsTurnedAwayForTheWindow(): void
+    {
+        $dir = self::tempDir().'/throttle';
+        $throttle = new SignOnThrottle($dir, 3, 300);
+        $now = 1_800_000_000;
+
+        self::assertSame(null, $throttle->retryAfter('203.0.113.7', $now));
+
+        $throttle->hit('203.0.113.7', $now);
+        $throttle->hit('203.0.113.7', $now + 10);
+        self::assertSame(null, $throttle->retryAfter('203.0.113.7', $now + 10));
+
+        $throttle->hit('203.0.113.7', $now + 20);
+        self::assertSame(280, $throttle->retryAfter('203.0.113.7', $now + 20));
+
+        // Another address is not held back for it.
+        self::assertSame(null, $throttle->retryAfter('203.0.113.8', $now + 20));
+
+        // Free again once the oldest failure has aged out, and held again by
+        // the next one while the other two still count.
+        self::assertSame(null, $throttle->retryAfter('203.0.113.7', $now + 300));
+        $throttle->hit('203.0.113.7', $now + 300);
+        self::assertSame(10, $throttle->retryAfter('203.0.113.7', $now + 300));
+
+        // Records nobody has added to within the window are removed.
+        touch($dir.'/'.SignOnThrottle::key('203.0.113.7'), $now);
+        $throttle->prune($now + 301);
+        self::assertSame([], glob($dir.'/*'));
+    }
+
+    public function testAnIpv6ClientIsCountedByItsNetworkAndTheLimiterCanBeOff(): void
+    {
+        $dir = self::tempDir().'/throttle';
+        $throttle = new SignOnThrottle($dir, 1, 60);
+
+        $throttle->hit('2001:db8:1:2::1', 1_800_000_000);
+
+        self::assertTrue($throttle->retryAfter('2001:db8:1:2:ffff::9', 1_800_000_000) !== null, 'One /64 must not get a fresh allowance per address.');
+        self::assertSame(null, $throttle->retryAfter('2001:db8:1:3::1', 1_800_000_000));
+        self::assertTrue(preg_match('/^[a-f0-9]{64}$/', SignOnThrottle::key('../../etc/passwd')) === 1);
+
+        $off = new SignOnThrottle(self::tempDir().'/off', 0, 60);
+        $off->hit('203.0.113.7');
+        self::assertSame(null, $off->retryAfter('203.0.113.7'));
+        self::assertTrue(! is_dir(dirname($dir).'/off') || glob(dirname($dir).'/off/*') === []);
     }
 
     public function testExpiredTokenIsRejectedAndRemoved(): void
