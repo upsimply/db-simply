@@ -212,6 +212,29 @@ final class PostgresTest extends TestCase
         }
     }
 
+    public function testAServerThatDoesNotAnswerIsLeftAndTheNextStatementRuns(): void
+    {
+        $target = $this->pgTarget();
+        // Without a statement timeout, so the server stays silent past the
+        // client's own wait.
+        $connect = function (string $database) use ($target): \PgSql\Connection {
+            $connection = pg_connect(sprintf(
+                "host='%s' port='%d' dbname='%s' user='%s' password='%s'",
+                $target['host'], $target['port'], $database, $target['user'], $target['password'],
+            ), PGSQL_CONNECT_FORCE_NEW);
+
+            self::assertTrue($connection !== false, 'The test connection must open.');
+
+            return $connection;
+        };
+        $client = new PgsqlClient($connect($target['database']), $target['database'], $connect, 1);
+
+        $started = microtime(true);
+        self::assertThrows(UserError::class, fn () => $client->run('SELECT pg_sleep(60)'), 'did not answer');
+        self::assertTrue(microtime(true) - $started < 15, 'Giving up on a silent server must not wait for it.');
+        self::assertSame('2', $client->value('SELECT 1 + 1'));
+    }
+
     public function testTheConsoleKeepsATransactionTheUserOpened(): void
     {
         $client = $this->pgClient(self::ITEMS);

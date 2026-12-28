@@ -42,6 +42,14 @@ final class PgsqlClient extends Client
     private bool $dropped = false;
 
     /**
+     * Connections that could not be ended on the server, held so that PHP
+     * does not close them (and wait on them) before the answer is out.
+     *
+     * @var list<PgConnection>
+     */
+    private static array $abandoned = [];
+
+    /**
      * @param  Closure(string): PgConnection  $connect  opens a connection to the named database
      * @param  int  $readTimeout  seconds a statement may take, which the connection has as its statement_timeout too
      */
@@ -123,10 +131,10 @@ final class PgsqlClient extends Client
             // A COPY to or from the client that the check above did not
             // recognise. libpq hands back this same result for as long as
             // the copy is open, so asking again would never end, and
-            // nothing here could feed or read the copy. Closing the
-            // connection ends it on the server.
+            // nothing here could feed or read the copy. The session is
+            // ended on the server, and the copy with it.
             if (in_array(pg_result_status($next), [PGSQL_COPY_IN, PGSQL_COPY_OUT], true)) {
-                $this->drop();
+                $this->drop(true);
 
                 throw new UserError(self::COPY_REFUSED);
             }
@@ -198,21 +206,60 @@ final class PgsqlClient extends Client
     }
 
     /**
-     * Give up on the connection: close it, and let the next statement open
-     * another.
+     * Give up on the connection, and let the next statement open another.
      *
-     * Closing does not wait for the server. Cancelling would: PHP's
-     * pg_cancel_query reads results until there are none left, which a
-     * server that is not answering never gets to, and which never ends
-     * while a COPY is open. Whatever transaction the connection was in is
-     * rolled back by the server once it finds the connection gone.
+     * Closing alone would wait: PHP reads every result that is left before
+     * it closes (pg_close and pg_cancel_query both do), which a server that
+     * is still working has not sent yet, and which never ends while a COPY
+     * is open. So the session is ended on the server first, from a second
+     * connection with the same credentials, which a role may do to its own
+     * sessions. The server rolls back whatever transaction it was in, and
+     * the close then finds a connection with nothing left to read.
+     *
+     * When the server cannot be reached to end the session, the connection
+     * is kept open and aside for the rest of the request instead of closed,
+     * so the answer still goes out.
      */
-    private function drop(): void
+    private function drop(bool $copying = false): void
     {
-        if (! $this->dropped) {
-            pg_close($this->connection);
-            $this->dropped = true;
-            $this->schema = null;
+        if ($this->dropped) {
+            return;
+        }
+
+        $connection = $this->connection;
+        $this->dropped = true;
+        $this->schema = null;
+
+        if (! $this->endOnServer($connection)) {
+            self::$abandoned[] = $connection;
+
+            return;
+        }
+
+        // An open COPY is left by its own call: it reads up to the end the
+        // server has just put to the session.
+        if ($copying) {
+            @pg_end_copy($connection);
+        }
+
+        @pg_close($connection);
+    }
+
+    /**
+     * End the connection's session on the server. False when that could not
+     * be done.
+     */
+    private function endOnServer(PgConnection $connection): bool
+    {
+        try {
+            $other = ($this->connect)($this->database);
+            $ended = @pg_query_params($other, 'SELECT pg_terminate_backend($1)', [pg_get_pid($connection)]);
+            $done = $ended !== false && pg_fetch_result($ended, 0, 0) === 't';
+            pg_close($other);
+
+            return $done;
+        } catch (\Throwable) {
+            return false;
         }
     }
 
