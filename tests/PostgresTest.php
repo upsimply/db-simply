@@ -189,6 +189,29 @@ final class PostgresTest extends TestCase
         self::assertTrue(str_contains($result['results'][1]['error'], 'relation "missing" does not exist'), $result['results'][1]['error']);
     }
 
+    public function testACopyThroughTheClientIsRefusedAndTheConnectionStaysUsable(): void
+    {
+        $client = $this->pgClient(self::ITEMS, "INSERT INTO items (name) VALUES ('kept')");
+        $console = new Console($client, 100, 1024);
+
+        // Refused before anything runs.
+        self::assertThrows(UserError::class, fn () => $console->run("DELETE FROM items WHERE name = 'kept'; COPY items TO STDOUT", null, false, true), 'COPY');
+        self::assertThrows(UserError::class, fn () => $client->run('COPY items (name) FROM STDIN'), 'COPY');
+        self::assertSame('1', $client->value('SELECT count(*) FROM items'));
+
+        // One the words do not give away (# is an operator here, and read
+        // as a comment; a second statement is not looked at) is only found
+        // out once the server has started it. The copy is left without
+        // waiting for it, and the next statement runs on a connection of
+        // its own.
+        foreach (['COPY (SELECT 1 # 2) TO STDOUT', 'SELECT 1; COPY items (name) FROM STDIN'] as $sql) {
+            $started = microtime(true);
+            self::assertThrows(UserError::class, fn () => $client->run($sql), 'COPY');
+            self::assertTrue(microtime(true) - $started < 5, 'Leaving a COPY must not wait.');
+            self::assertSame('1', $client->value('SELECT count(*) FROM items'));
+        }
+    }
+
     public function testTheConsoleKeepsATransactionTheUserOpened(): void
     {
         $client = $this->pgClient(self::ITEMS);

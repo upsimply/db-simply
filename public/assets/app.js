@@ -386,10 +386,28 @@ document.addEventListener('alpine:init', () => {
             this.pending++;
 
             try {
-                const response = await fetch('api.php?' + params.toString(), { credentials: 'same-origin', ...options });
+                const response = await this.send('api.php?' + params.toString(), { credentials: 'same-origin', ...options });
                 return await this.unwrap(response);
             } finally {
                 this.pending--;
+            }
+        },
+
+        /**
+         * Send a request, waiting out a 429. The server holds an account to
+         * a few requests at once and turns one more away before doing any
+         * of it, so the same request is sent again after the wait it names.
+         * Past the last try the refusal is returned, and shown as an error.
+         */
+        async send(url, options, tries = 3) {
+            for (let attempt = 1; ; attempt++) {
+                const response = await fetch(url, options);
+
+                if (response.status !== 429 || attempt >= tries) {
+                    return response;
+                }
+
+                await sleep(Math.min(10, Math.max(1, Number(response.headers.get('Retry-After')) || 1)) * 1000);
             }
         },
 
@@ -1503,12 +1521,14 @@ document.addEventListener('alpine:init', () => {
             this.pending++;
 
             try {
-                const response = await fetch('import.php?' + params.toString(), {
+                // A part of the import that is still running, after an
+                // answer that never arrived, may take its whole budget.
+                const response = await this.send('import.php?' + params.toString(), {
                     method: 'POST',
                     credentials: 'same-origin',
                     headers,
                     body: json !== null ? JSON.stringify(json) : body,
-                });
+                }, 30);
 
                 return await this.unwrap(response);
             } finally {

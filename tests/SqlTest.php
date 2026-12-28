@@ -156,6 +156,31 @@ final class SqlTest extends TestCase
         self::assertSame(null, Analyzer::analyze("SELECT 'DROP TABLE t'")['destructive']);
     }
 
+    public function testACopyToOrFromTheClientIsRecognised(): void
+    {
+        foreach ([
+            'COPY items FROM STDIN',
+            'copy items (id, name) from stdin with (format csv)',
+            'COPY items TO STDOUT',
+            "COPY (SELECT * FROM items WHERE name = 'x') TO STDOUT WITH CSV HEADER",
+            "/* note */ COPY items TO\n stdout",
+            'COPY BINARY items FROM STDIN',
+        ] as $sql) {
+            self::assertTrue(Analyzer::copiesThroughClient($sql), "Expected a COPY through the client: {$sql}");
+        }
+
+        foreach ([
+            "COPY items TO '/tmp/items.csv'",
+            "COPY items FROM PROGRAM 'cat /tmp/items.csv'",
+            "SELECT 'COPY items TO STDOUT'",
+            'SELECT stdin FROM copy',
+            "INSERT INTO log (note) VALUES ('copy to stdout')",
+            'COPY (SELECT stdout FROM t) TO \'/tmp/x\'',
+        ] as $sql) {
+            self::assertTrue(! Analyzer::copiesThroughClient($sql), "Not a COPY through the client: {$sql}");
+        }
+    }
+
     /**
      * @param  list<Statement>  $statements
      * @return list<string>

@@ -26,6 +26,10 @@ final class ApiTest extends TestCase
         $csrf = $session->csrf();
         session_write_close();
 
+        // What the browser sends back on every later request: a session is
+        // only ever reopened for a request that carries its cookie.
+        $_COOKIE[session_name()] = session_id();
+
         $api = new Api($config, $session, new Connection($config));
         $query = ['db' => $target['database'], 'table' => 't'];
 
@@ -36,5 +40,6 @@ final class ApiTest extends TestCase
 
         self::assertSame(['t'], array_column($api->handle('GET', 'tables', $query, []), 'name'));
         session_write_close();
+        unset($_COOKIE[session_name()]);
     }
 }

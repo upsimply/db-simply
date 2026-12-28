@@ -88,7 +88,19 @@ return [
         // Tables estimated to hold more rows than this show the estimate
         // instead of being counted, unless a filter is applied.
         'exact_count' => 100000,
+        // Requests one account may have running at once, by kind: the
+        // page's own short ones, SQL console runs, exports, and the requests
+        // that run an import's statements. One more is answered 429. 0 for
+        // any number.
+        'concurrent_requests' => 3,
+        'concurrent_queries' => 2,
+        'concurrent_exports' => 1,
+        'concurrent_imports' => 1,
     ],
+
+    // Where the lock files that count them are kept, a handful per account.
+    // Writable by the PHP-FPM pool and nobody else.
+    'lock_dir' => __DIR__.'/storage/locks',
 
     // Decode PHP-serialized values for display. They are read without
     // unserialize(), so classes are never instantiated.

@@ -32,6 +32,11 @@ try {
     echo json_encode(['data' => $data], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
 } catch (UserError $e) {
     http_response_code($e->status);
+
+    if ($e->retryAfter !== null) {
+        header('Retry-After: '.$e->retryAfter);
+    }
+
     echo json_encode(['error' => $e->getMessage()], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
 } catch (Throwable $e) {
     error_log('db-simply: '.$e);

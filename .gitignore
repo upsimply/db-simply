@@ -4,9 +4,11 @@
 /storage/sessions/*
 /storage/sso-tokens/*
 /storage/imports/*
+/storage/locks/*
 !/storage/sessions/.gitignore
 !/storage/sso-tokens/.gitignore
 !/storage/imports/.gitignore
+!/storage/locks/.gitignore
 .DS_Store
 .idea/
 .vscode/

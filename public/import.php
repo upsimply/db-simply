@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use DbSimply\AccountLimit;
 use DbSimply\Catalog;
 use DbSimply\Connection;
 use DbSimply\Import;
@@ -30,10 +31,19 @@ header('Content-Type: application/json; charset=utf-8');
  *
  * Every POST carries the session's CSRF token in X-CSRF-Token. An import can
  * only be seen or driven by the session that started it.
+ *
+ * An account runs one chunk or run request at a time (limits.concurrent_imports):
+ * another is answered 429 before anything of it is stored or run, and is
+ * sent again as it is.
  */
 
-$respond = static function (mixed $data, int $status = 200): never {
+$respond = static function (mixed $data, int $status = 200, ?int $retryAfter = null): never {
     http_response_code($status);
+
+    if ($retryAfter !== null) {
+        header('Retry-After: '.$retryAfter);
+    }
+
     echo json_encode($status < 400 ? ['data' => $data] : ['error' => $data], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
     exit;
 };
@@ -66,6 +76,23 @@ try {
     );
 
     $session->release();
+
+    // The requests that run statements keep a worker for the whole of their
+    // budget, so an account has one of them at a time; the page sends them
+    // one after another anyway, and waits out a refusal. The rest are short
+    // and counted with the page's other requests.
+    $running = in_array($action, ['chunk', 'run'], true);
+    $limit = new AccountLimit((string) $config->get('lock_dir'));
+
+    if (! $limit->acquire(
+        $session->account($grant),
+        $running ? AccountLimit::IMPORTS : AccountLimit::REQUESTS,
+        $config->int($running ? 'limits.concurrent_imports' : 'limits.concurrent_requests'),
+    )) {
+        throw new UserError($running
+            ? 'The database is still running another part of an import. Wait a moment and try again.'
+            : 'The database is busy with your other requests. Wait a moment and try again.', 429, $running ? 2 : 1);
+    }
 
     $driver = (new Connection($config))->driver($grant);
 
@@ -134,7 +161,7 @@ try {
             throw new UserError('Unknown action.', 404);
     }
 } catch (UserError $e) {
-    $respond($e->getMessage(), $e->status);
+    $respond($e->getMessage(), $e->status, $e->retryAfter);
 } catch (Throwable $e) {
     error_log('db-simply: import failed: '.$e);
     $respond('Something went wrong. The error has been logged.', 500);

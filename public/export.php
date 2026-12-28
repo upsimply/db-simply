@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use DbSimply\AccountLimit;
 use DbSimply\Catalog;
 use DbSimply\Connection;
 use DbSimply\Download;
@@ -43,6 +44,17 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST' || ! $session->verifyCsrf($
 }
 
 $session->release();
+
+// An export streams for as long as the data takes and holds a PHP worker all
+// the while. The place is kept until the request ends, the browser giving up
+// on the download included.
+$limit = new AccountLimit((string) $config->get('lock_dir'));
+
+if (! $limit->acquire($session->account($grant), AccountLimit::EXPORTS, $config->int('limits.concurrent_exports'))) {
+    header('Retry-After: 30');
+    $fail('An export of the database is still running. Wait for it to finish, or cancel it, and try again.', 429);
+}
+
 set_time_limit(0);
 
 $download = null;

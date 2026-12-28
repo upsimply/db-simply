@@ -39,6 +39,24 @@ final class Analyzer
     }
 
     /**
+     * Whether a statement is a PostgreSQL COPY to or from the client: COPY …
+     * FROM STDIN or COPY … TO STDOUT. The rows of one travel on the
+     * connection itself, which only a client written for it can feed or
+     * read. A COPY to or from a file on the server is not one of these.
+     */
+    public static function copiesThroughClient(string $sql): bool
+    {
+        // Nearly every statement is told apart without reading its words.
+        if (stripos($sql, 'COPY') === false) {
+            return false;
+        }
+
+        [$words] = self::words($sql);
+
+        return ($words[0] ?? '') === 'COPY' && array_intersect(['STDIN', 'STDOUT'], $words) !== [];
+    }
+
+    /**
      * The statement's verb. A WITH clause is looked past, to the statement
      * its common table expressions feed.
      *

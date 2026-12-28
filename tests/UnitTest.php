@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace DbSimply\Tests;
 
+use DbSimply\AccountLimit;
+use DbSimply\Api;
 use DbSimply\Catalog;
 use DbSimply\Codec;
 use DbSimply\Config;
@@ -224,6 +226,157 @@ final class UnitTest extends TestCase
         self::assertSame(null, $session->grant());
 
         session_write_close();
+    }
+
+    public function testAVisitorWithoutASessionCookieLeavesNoSessionFile(): void
+    {
+        $dir = self::tempDir();
+        $config = Config::fromArray($dir, ['session' => ['save_path' => $dir, 'secure' => false, 'slots' => true]]);
+        $grant = ['user' => 'acct', 'password' => 'hunter2', 'database' => null, 'label' => 'Acme', 'readonly' => false];
+        $slot = Session::slotFor($grant);
+
+        // Another account's cookie, and the proof of a sign-on under way,
+        // are not this slot's session.
+        $_COOKIE['DbSimplySession-'.str_repeat('0', 16)] = 'someone-elses';
+        $_COOKIE['DbSimplySessionSignOn'] = bin2hex(random_bytes(32));
+
+        foreach ([new Session($config), new Session($config, $slot)] as $session) {
+            self::assertSame(null, $session->grant());
+            self::assertSame('', $session->csrf());
+            self::assertTrue(! $session->verifyCsrf(''));
+            $session->signOut();
+        }
+
+        self::assertSame(PHP_SESSION_NONE, session_status());
+        self::assertSame([], glob($dir.'/*'));
+
+        (new Session($config, $slot))->signIn($grant);
+        session_write_close();
+
+        self::assertSame(1, count(glob($dir.'/sess_*') ?: []));
+        self::assertSame('1', ini_get('session.gc_probability'), 'Expired session files must be collected by PHP itself.');
+        self::assertSame('100', ini_get('session.gc_divisor'));
+
+        // The request that carries the slot's cookie reads the session back.
+        $_COOKIE['DbSimplySession-'.$slot] = session_id();
+        self::assertSame('hunter2', (new Session($config, $slot))->grant()['password'] ?? null);
+        session_write_close();
+
+        unset($_COOKIE['DbSimplySession-'.str_repeat('0', 16)], $_COOKIE['DbSimplySessionSignOn'], $_COOKIE['DbSimplySession-'.$slot], $_COOKIE['DbSimplySessionKey-'.$slot]);
+        session_name('DbSimplySession');
+    }
+
+    public function testAnAccountIsHeldToSoManyRequestsOfAKindAtOnce(): void
+    {
+        $dir = self::tempDir().'/locks';
+        $requests = [new AccountLimit($dir), new AccountLimit($dir), new AccountLimit($dir)];
+
+        self::assertTrue($requests[0]->acquire('acct-one', AccountLimit::REQUESTS, 2));
+        self::assertTrue($requests[1]->acquire('acct-one', AccountLimit::REQUESTS, 2));
+        self::assertTrue(! $requests[2]->acquire('acct-one', AccountLimit::REQUESTS, 2), 'A third request of the account must be refused.');
+
+        // Another kind of request, and another account, have places of their own.
+        self::assertTrue($requests[2]->acquire('acct-one', AccountLimit::EXPORTS, 1));
+        self::assertTrue($requests[2]->acquire('acct-two', AccountLimit::REQUESTS, 2));
+        self::assertTrue(! (new AccountLimit($dir))->acquire('acct-one', AccountLimit::EXPORTS, 1));
+
+        // A request that ended has given its place back.
+        $requests[0]->release();
+        self::assertTrue((new AccountLimit($dir))->acquire('acct-one', AccountLimit::REQUESTS, 2));
+
+        // 0 switches a limit off, and leaves no file behind.
+        $off = self::tempDir().'/off';
+        self::assertTrue((new AccountLimit($off))->acquire('acct-one', AccountLimit::REQUESTS, 0));
+        self::assertTrue(! is_dir($off));
+
+        // Where the directory cannot be used, nothing is held back.
+        $file = self::tempDir().'/file';
+        touch($file);
+        self::assertTrue((new AccountLimit($file.'/locks'))->acquire('acct-one', AccountLimit::EXPORTS, 1));
+        self::assertTrue((new AccountLimit($file.'/locks'))->acquire('acct-one', AccountLimit::EXPORTS, 1));
+    }
+
+    public function testTheApiTurnsARequestAwayWhileTheAccountsPlacesAreTaken(): void
+    {
+        $dir = self::tempDir();
+        // An SQLite file that is not there: a request that is let in gets as
+        // far as opening the database, and no further.
+        $config = Config::fromArray($dir, [
+            'db' => ['driver' => 'sqlite', 'database' => $dir.'/missing.db'],
+            'session' => ['save_path' => $dir.'/sessions', 'secure' => false],
+            'limits' => ['concurrent_requests' => 1, 'concurrent_queries' => 1],
+        ]);
+        mkdir($dir.'/sessions');
+
+        $grant = ['user' => 'acct', 'password' => null, 'database' => null, 'label' => 'Acme', 'readonly' => false];
+        $session = new Session($config);
+        $session->signIn($grant);
+        $csrf = $session->csrf();
+        // What the browser sends back on every later request.
+        $_COOKIE[session_name()] = session_id();
+        $api = new Api($config, $session, new Connection($config));
+
+        $other = new AccountLimit($dir.'/storage/locks');
+        self::assertTrue($other->acquire($session->account($grant), AccountLimit::REQUESTS, 1));
+
+        $error = self::assertThrows(UserError::class, fn () => $api->handle('GET', 'tables', [], []), 'busy with your other requests');
+        self::assertSame([429, 1], [$error->status, $error->retryAfter]);
+
+        // The console is counted on its own, and a request that ended has
+        // given its place back: neither is turned away here.
+        foreach ([1, 2] as $attempt) {
+            self::assertSame(503, self::assertThrows(UserError::class, fn () => $api->handle('POST', 'query', [], ['sql' => 'SELECT 1'], $csrf))->status);
+        }
+
+        self::assertTrue($other->acquire($session->account($grant), AccountLimit::QUERIES, 1));
+        $error = self::assertThrows(UserError::class, fn () => $api->handle('POST', 'query', [], ['sql' => 'SELECT 1'], $csrf), 'still running your other queries');
+        self::assertSame(429, $error->status);
+
+        $other->release();
+        self::assertSame(503, self::assertThrows(UserError::class, fn () => $api->handle('GET', 'tables', [], []))->status);
+
+        session_write_close();
+        unset($_COOKIE[session_name()]);
+    }
+
+    public function testLockFilesAreNamedByAHashAndThoseLeftUnusedAreRemoved(): void
+    {
+        $dir = self::tempDir().'/locks';
+        $held = new AccountLimit($dir);
+        $ended = new AccountLimit($dir);
+
+        self::assertTrue($held->acquire('../../etc/passwd', AccountLimit::REQUESTS, 3));
+        self::assertTrue($ended->acquire('acct-two', AccountLimit::REQUESTS, 3));
+        $ended->release();
+
+        $files = glob($dir.'/*') ?: [];
+        self::assertSame(2, count($files));
+
+        foreach ($files as $file) {
+            self::assertTrue(preg_match('/^[a-f0-9]{32}\.[0-9]+$/', basename($file)) === 1, basename($file));
+        }
+
+        // Nothing is removed within the day, and never a file a request holds.
+        $ended->prune();
+        self::assertSame(2, count(glob($dir.'/*') ?: []));
+
+        $ended->prune(time() + 2 * 86400);
+        self::assertSame(1, count(glob($dir.'/*') ?: []));
+        self::assertTrue(! (new AccountLimit($dir))->acquire('../../etc/passwd', AccountLimit::REQUESTS, 1));
+    }
+
+    public function testAnAccountIsItsSlotOrItsUserAndLabelNeverItsTarget(): void
+    {
+        $dir = self::tempDir();
+        $config = Config::fromArray($dir, ['session' => ['save_path' => $dir]]);
+        $grant = ['user' => 'acct', 'label' => 'Acme', 'target' => 'first-sign-on'];
+
+        $account = (new Session($config))->account($grant);
+
+        self::assertSame(Session::slotFor($grant), $account);
+        self::assertSame($account, (new Session($config))->account([...$grant, 'target' => 'second-sign-on']));
+        self::assertTrue($account !== (new Session($config))->account([...$grant, 'label' => 'Other']));
+        self::assertSame('0123456789abcdef', (new Session($config, '0123456789abcdef'))->account($grant));
     }
 
     public function testSecureSessionCookiesCannotBeSetFromASiblingSubdomain(): void

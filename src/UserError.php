@@ -11,7 +11,10 @@ use RuntimeException;
  */
 class UserError extends RuntimeException
 {
-    public function __construct(string $message, public readonly int $status = 422)
+    /**
+     * @param  ?int  $retryAfter  seconds after which the same request may work, for the Retry-After header
+     */
+    public function __construct(string $message, public readonly int $status = 422, public readonly ?int $retryAfter = null)
     {
         parent::__construct($message);
     }

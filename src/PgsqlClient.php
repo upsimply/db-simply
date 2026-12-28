@@ -19,6 +19,14 @@ use PgSql\Result;
  */
 final class PgsqlClient extends Client
 {
+    private const string COPY_REFUSED = 'COPY to or from the client (STDIN, STDOUT) is not available here. Export a table or a query as CSV instead.';
+
+    /**
+     * Seconds the server is given past its own statement timeout to say so,
+     * before the wait for an answer is given up from this side.
+     */
+    private const int ANSWER_GRACE = 5;
+
     private ?string $version = null;
 
     private ?string $schema = null;
@@ -28,12 +36,20 @@ final class PgsqlClient extends Client
     private ?string $insertId = null;
 
     /**
+     * Whether the connection was given up on, and closed: the next statement
+     * opens another.
+     */
+    private bool $dropped = false;
+
+    /**
      * @param  Closure(string): PgConnection  $connect  opens a connection to the named database
+     * @param  int  $readTimeout  seconds a statement may take, which the connection has as its statement_timeout too
      */
     public function __construct(
         private PgConnection $connection,
         private string $database,
         private readonly Closure $connect,
+        private readonly int $readTimeout = 300,
     ) {}
 
     public function driver(): string
@@ -41,8 +57,17 @@ final class PgsqlClient extends Client
         return self::PGSQL;
     }
 
+    /**
+     * The connection in use. One that was given up on is replaced here, with
+     * the same credentials and session settings.
+     */
     public function connection(): PgConnection
     {
+        if ($this->dropped) {
+            $this->connection = ($this->connect)($this->database);
+            $this->dropped = false;
+        }
+
         return $this->connection;
     }
 
@@ -64,16 +89,49 @@ final class PgsqlClient extends Client
      */
     public function run(string $sql): Result
     {
-        if (! pg_send_query($this->connection, $sql)) {
-            throw new UserError(pg_last_error($this->connection) ?: 'The query could not be sent.');
+        if (Sql\Analyzer::copiesThroughClient($sql)) {
+            throw new UserError(self::COPY_REFUSED);
         }
 
-        $result = pg_get_result($this->connection);
+        $connection = $this->connection();
 
-        // Drain anything after the first result, so the connection is ready
-        // for the next statement whatever was sent.
-        while (pg_get_result($this->connection) !== false) {
-            // nothing
+        if (! pg_send_query($connection, $sql)) {
+            throw new UserError(pg_last_error($connection) ?: 'The query could not be sent.');
+        }
+
+        // The server ends a statement at its statement_timeout, which is
+        // the same number of seconds, and says so. The wait here is for a
+        // server that says nothing at all.
+        $deadline = microtime(true) + max(1, $this->readTimeout) + self::ANSWER_GRACE;
+        $result = false;
+
+        // Every result is taken, not only the first, so the connection is
+        // ready for the next statement whatever was sent.
+        while (true) {
+            if (! $this->await($connection, $deadline)) {
+                $this->drop();
+
+                throw new UserError('The database server did not answer in time. The statement may still be running there.', 504);
+            }
+
+            $next = pg_get_result($connection);
+
+            if ($next === false) {
+                break;
+            }
+
+            // A COPY to or from the client that the check above did not
+            // recognise. libpq hands back this same result for as long as
+            // the copy is open, so asking again would never end, and
+            // nothing here could feed or read the copy. Closing the
+            // connection ends it on the server.
+            if (in_array(pg_result_status($next), [PGSQL_COPY_IN, PGSQL_COPY_OUT], true)) {
+                $this->drop();
+
+                throw new UserError(self::COPY_REFUSED);
+            }
+
+            $result = $result === false ? $next : $result;
         }
 
         if ($result === false) {
@@ -90,6 +148,72 @@ final class PgsqlClient extends Client
         }
 
         return $result;
+    }
+
+    /**
+     * Wait until the server has answered, so that reading the result does
+     * not block, or until the deadline. False when the deadline passed with
+     * the server still silent.
+     *
+     * pg_get_result waits for as long as the server takes, and a worker
+     * that waits on a server that never answers is lost to every account.
+     */
+    private function await(PgConnection $connection, float $deadline): bool
+    {
+        $socket = null;
+
+        while (pg_connection_busy($connection)) {
+            // A connection that broke has nothing more to wait for: reading
+            // the result reports it.
+            if (pg_connection_status($connection) !== PGSQL_CONNECTION_OK) {
+                return true;
+            }
+
+            $remaining = $deadline - microtime(true);
+
+            if ($remaining <= 0) {
+                return false;
+            }
+
+            $socket ??= pg_socket($connection);
+
+            // Without the socket there is nothing to wait on but the result.
+            if (! is_resource($socket)) {
+                return true;
+            }
+
+            $read = [$socket];
+            $write = null;
+            $except = null;
+            // A second at most, then the connection is asked again: the
+            // wait must end at the deadline whatever the socket reports.
+            $wait = min(1.0, $remaining);
+
+            if (@stream_select($read, $write, $except, (int) $wait, (int) (($wait - (int) $wait) * 1e6)) === false) {
+                usleep(50000);
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Give up on the connection: close it, and let the next statement open
+     * another.
+     *
+     * Closing does not wait for the server. Cancelling would: PHP's
+     * pg_cancel_query reads results until there are none left, which a
+     * server that is not answering never gets to, and which never ends
+     * while a COPY is open. Whatever transaction the connection was in is
+     * rolled back by the server once it finds the connection gone.
+     */
+    private function drop(): void
+    {
+        if (! $this->dropped) {
+            pg_close($this->connection);
+            $this->dropped = true;
+            $this->schema = null;
+        }
     }
 
     public function statement(string $sql): int
@@ -126,7 +250,7 @@ final class PgsqlClient extends Client
             return 'NULL';
         }
 
-        $quoted = pg_escape_literal($this->connection, $value);
+        $quoted = pg_escape_literal($this->connection(), $value);
 
         if ($quoted === false) {
             throw new UserError('That value cannot be used in a query.');
@@ -160,9 +284,13 @@ final class PgsqlClient extends Client
         }
 
         $connection = ($this->connect)($database);
-        pg_close($this->connection);
+
+        if (! $this->dropped) {
+            pg_close($this->connection);
+        }
 
         $this->connection = $connection;
+        $this->dropped = false;
         $this->database = $database;
         $this->schema = null;
     }
@@ -306,7 +434,7 @@ final class PgsqlClient extends Client
     public function withCursor(string $sql, Closure $callback): mixed
     {
         $cursor = 'db_simply_cursor';
-        $ownTransaction = pg_transaction_status($this->connection) === PGSQL_TRANSACTION_IDLE;
+        $ownTransaction = pg_transaction_status($this->connection()) === PGSQL_TRANSACTION_IDLE;
 
         if ($ownTransaction) {
             $this->run('BEGIN');
@@ -317,7 +445,8 @@ final class PgsqlClient extends Client
             $value = $callback($cursor);
             $this->run('CLOSE '.$cursor);
         } catch (UserError $e) {
-            if ($ownTransaction) {
+            // A connection that was given up on took its transaction along.
+            if ($ownTransaction && ! $this->dropped) {
                 @pg_query($this->connection, 'ROLLBACK');
             }
 
@@ -333,7 +462,10 @@ final class PgsqlClient extends Client
 
     public function close(): void
     {
-        pg_close($this->connection);
+        // One that was given up on is closed already.
+        if (! $this->dropped) {
+            pg_close($this->connection);
+        }
     }
 
     protected function fetch(string $sql, bool $associative): array

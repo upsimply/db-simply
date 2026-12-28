@@ -261,6 +261,15 @@ final class Console
      */
     private function runPostgres(PgsqlClient $client, array $statements, ?string $database): array
     {
+        // Refused before anything runs, like a statement a read-only session
+        // may not run: the rows of such a COPY travel on the connection
+        // itself, which the console can neither feed nor read.
+        foreach ($statements as $statement) {
+            if (Analyzer::copiesThroughClient($statement->sql)) {
+                throw new UserError(sprintf('Statement on line %d is a COPY to or from the client (STDIN, STDOUT), which is not available here. Export a table or a query as CSV instead.', $statement->line), 400);
+            }
+        }
+
         if ($database !== null) {
             $client->useDatabase($database);
         }

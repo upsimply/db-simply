@@ -88,6 +88,21 @@ final class Api
 
         $this->session->release();
 
+        // The console's statements run for as long as they take, so they are
+        // counted apart from the page's own requests: a session waiting on
+        // its queries can still browse, and open the process list to stop
+        // them.
+        $limit = new AccountLimit((string) $this->config->get('lock_dir'));
+        $admitted = $action === 'query'
+            ? $limit->acquire($this->session->account($grant), AccountLimit::QUERIES, $this->config->int('limits.concurrent_queries'))
+            : $limit->acquire($this->session->account($grant), AccountLimit::REQUESTS, $this->config->int('limits.concurrent_requests'));
+
+        if (! $admitted) {
+            throw new UserError($action === 'query'
+                ? 'The database is still running your other queries. Wait for one to finish, or stop it under Processes, and try again.'
+                : 'The database is busy with your other requests. Wait a moment and try again.', 429, 1);
+        }
+
         try {
             if (isset(self::MYSQL_ONLY[$action]) && ! $this->client($grant)->isMysql()) {
                 throw new UserError('This is not available on '.$this->client($grant)->label().' yet.', 400);
@@ -97,6 +112,7 @@ final class Api
         } finally {
             $this->client?->close();
             $this->client = null;
+            $limit->release();
         }
     }
 

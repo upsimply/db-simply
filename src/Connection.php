@@ -262,7 +262,7 @@ final class Connection
 
         $connect = fn (string $name): PgConnection => $this->connectPostgres($grant, $name);
 
-        return new PgsqlClient($connect($database), $database, $connect);
+        return new PgsqlClient($connect($database), $database, $connect, max(1, $this->config->int('db.read_timeout')));
     }
 
     /**

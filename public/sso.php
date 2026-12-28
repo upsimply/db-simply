@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use DbSimply\AccountLimit;
 use DbSimply\Connection;
 use DbSimply\Session;
 use DbSimply\SignOnThrottle;
@@ -67,6 +68,7 @@ try {
 } finally {
     $tokens->prune();
     $throttle->prune();
+    (new AccountLimit((string) $config->get('lock_dir')))->prune();
 }
 
 // An instance that reaches each account through a socket of its own cannot

@@ -34,8 +34,8 @@ done
 printf '%s\n' "$version" > "$app/VERSION"
 
 # Writable at runtime, empty in the archive.
-mkdir -p "$app/storage/sessions" "$app/storage/sso-tokens" "$app/storage/throttle" "$app/storage/imports"
-chmod 700 "$app/storage/sessions" "$app/storage/sso-tokens" "$app/storage/throttle" "$app/storage/imports"
+mkdir -p "$app/storage/sessions" "$app/storage/sso-tokens" "$app/storage/throttle" "$app/storage/imports" "$app/storage/locks"
+chmod 700 "$app/storage/sessions" "$app/storage/sso-tokens" "$app/storage/throttle" "$app/storage/imports" "$app/storage/locks"
 
 # Nothing from a developer's machine or git may ride along: the Matter
 # heading font on a trial licence included, which may sit in public/assets/fonts.

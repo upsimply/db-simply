@@ -23,6 +23,8 @@ A small, self-hosted web UI for MariaDB, MySQL, PostgreSQL and SQLite, built to 
 
 On PostgreSQL, DB Simply covers the everyday work: databases and the tables of their current schema (`public`, unless the role's `search_path` says otherwise), browsing, sorting, filtering and searching rows, editing, inserting and deleting them by key, the structure read-only (columns, indexes, foreign keys, triggers and a rebuilt `CREATE` statement), the SQL console (dollar-quoted function bodies included; a `SELECT` is read through a cursor so only the rows shown are fetched), searching a whole database, CSV export, and your own running queries.
 
+The console refuses `COPY … FROM STDIN` and `COPY … TO STDOUT`, whose rows travel on the connection itself: export a table or a query as CSV instead. A statement the server has not answered a few seconds after `DB_SIMPLY_DB_READ_TIMEOUT` (which is also the connection's `statement_timeout`) is given up on, and its connection closed.
+
 Not yet on PostgreSQL, and hidden there: changing the structure, SQL dumps and imports (use `pg_dump` and `psql`/`pg_restore`), find and replace, functions and triggers as objects, and table maintenance.
 
 ### SQLite
@@ -73,6 +75,8 @@ chown -R www-data:www-data storage
 chmod 700 storage/sessions storage/sso-tokens storage/imports
 ```
 
+`storage/throttle` and `storage/locks` are made at runtime, `0700`, when they are first needed.
+
 Point the web server at `public/`, and let it run `index.php`, `sso.php`, `api.php`, `export.php`, `import.php` and `logout.php`. Imports upload in 8 MB chunks, so allow request bodies of at least 9 MB, in the web server and in PHP's `post_max_size`. There are examples for nginx and PHP-FPM in [`examples/`](examples).
 
 ## Configure
@@ -106,6 +110,8 @@ The settings that matter:
 | `DB_SIMPLY_IMPORT_WINDOW_BYTES` | The most of an import that may wait on disk to be run, which is also the largest single statement a file may hold. Default 256 MB. |
 | `DB_SIMPLY_IMPORT_MAX_CONCURRENT` | Imports held at once across every session. Default 0, any number. A session has one at a time either way. |
 | `DB_SIMPLY_IMPORT_BUDGET` | Seconds each import request runs statements before it reports progress. Default 20; keep it well under the web server's timeout. |
+| `DB_SIMPLY_CONCURRENT_REQUESTS`, `DB_SIMPLY_CONCURRENT_QUERIES`, `DB_SIMPLY_CONCURRENT_EXPORTS`, `DB_SIMPLY_CONCURRENT_IMPORTS` | Requests one account may have running at once: the page's own short ones (default 3), SQL console runs (2), exports (1), and the requests that run an import's statements (1). One more is answered 429 with `Retry-After`; the page waits and sends it again. 0 switches a limit off. |
+| `DB_SIMPLY_LOCK_DIR` | Where the lock files that count them are kept, a handful per account. Defaults to `storage/locks`. |
 | `DB_SIMPLY_CSV_ESCAPE_FORMULAS` | `true` prefixes a quote to CSV values a spreadsheet would run as a formula (`=`, `+`, `-`, `@`), for exports opened in Excel or Sheets. Numbers are left alone. Default `false`, so a CSV holds exactly what the database does. |
 
 See [`.env.example`](.env.example) for all of them.
@@ -157,6 +163,8 @@ By default one install serves one database server, the one in its configuration.
 - With the driver coming from the token, list both families' system databases in `DB_SIMPLY_HIDDEN_DATABASES` (`information_schema,performance_schema,mysql,sys,postgres`), and install both `mysqli` and `pgsql`.
 - Set `DB_SIMPLY_SESSION_SLOTS=true`, so a person with two accounts open has a session for each. Sessions then live under `/s/<slot>/`, and the web server strips that prefix before PHP sees the path (`rewrite "^/s/[0-9a-f]{16}/(.*)$" /$1 last;` in nginx, see [`examples/nginx.conf`](examples/nginx.conf)). The same account opened again takes the place of its earlier session.
 - Set `DB_SIMPLY_SSO_REQUIRE_BINDING=true`: with one hostname for every account, a sign-on link that worked in any browser would be worth stealing.
+- Give the pool at least a few more workers than one account can hold: by default 7 (`DB_SIMPLY_CONCURRENT_*`: 3 requests, 2 console runs, an export and an import). An account is its session's slot, so every sign-on of one account shares the same places.
+- Where the code is read-only, point everything that is written at a directory that is not: `DB_SIMPLY_SESSION_PATH`, `DB_SIMPLY_TOKEN_DIR`, `DB_SIMPLY_SSO_THROTTLE_DIR`, `DB_SIMPLY_IMPORT_DIR` and `DB_SIMPLY_LOCK_DIR`.
 - Run the PHP-FPM pool with no network access at all (systemd's `RestrictAddressFamilies=AF_UNIX` and `IPAddressDeny=any`). The sockets are then the only thing it can reach, and each still asks for its account's password.
 
 ## Security notes
@@ -165,6 +173,8 @@ By default one install serves one database server, the one in its configuration.
 - The password is kept in the server-side session encrypted, under a key held only in a cookie of its own. The session file alone does not reveal it.
 - `LOAD DATA LOCAL INFILE` is switched off on every connection, so a query cannot read files the web server can see.
 - Read-only sessions refuse any statement that is not a read, and every connection they open is held to read-only transactions on the server as well, so a stored function called from a `SELECT` cannot write either. They cannot edit rows, change structure, drop objects, run table operations or import.
+- The PHP-FPM pool is shared by every account an install serves, so no account may hold more than a few workers at once: its requests are counted by kind (`DB_SIMPLY_CONCURRENT_REQUESTS` and the three beside it), and one more than the limit is answered 429 before it has done anything. Without session slots an account is the sign-on's `user` and `label` together. Set `request_terminate_timeout` on the pool as a backstop.
+- A visitor who is not signed in is given no session: only a sign-on creates a session file, and PHP's own collector removes the files of sessions that have ended, whatever the distribution's cron job sweeps.
 - Hidden databases are left out of the lists and cannot be opened in the browser, but the SQL console reaches whatever the user's privileges allow. Keep a database from a user by not granting it, not by hiding it.
 - Structure changes are built from checked parts, never from text the browser sends: types come from a fixed list, lengths must be numbers, names are quoted, values are quoted literals, and the only default expression is `CURRENT_TIMESTAMP`. Anything else is written in the SQL editor, where it is plain to see.
 - The process list shows only the signed-in user's own connections, and only those can be stopped.

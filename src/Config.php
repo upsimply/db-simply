@@ -133,6 +133,9 @@ final class Config
                 'idle_timeout' => 1800,
                 'lifetime' => 28800,
             ],
+            // Lock files, a handful per account: what holds an account to
+            // the requests it may have running at once (limits.concurrent_*).
+            'lock_dir' => $root.'/storage/locks',
             'panel_url' => null,
             'title' => 'upsimply database',
             'limits' => [
@@ -141,6 +144,14 @@ final class Config
                 'value_preview' => 1048576,
                 'query_rows' => 1000,
                 'exact_count' => 100000,
+                // Requests one account may have running at once, by kind:
+                // the page's own short ones, SQL console runs, exports, and
+                // the requests that run an import's statements. One more is
+                // answered 429. 0 for any number.
+                'concurrent_requests' => 3,
+                'concurrent_queries' => 2,
+                'concurrent_exports' => 1,
+                'concurrent_imports' => 1,
             ],
             'decode_serialized' => true,
             // Off: a CSV holds exactly what the database does.
